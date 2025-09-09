@@ -24,40 +24,25 @@ from rvc.lib.utils import format_title
 now_dir = os.getcwd()
 sys.path.append(now_dir)
 
+supported_audio_ext = { "wav", "mp3", "flac", "ogg", "opus", "m4a", "mp4", "aac", "alac", "wma", "aiff", "webm", "ac3", }
 
-sup_audioext = {
-    "wav",
-    "mp3",
-    "flac",
-    "ogg",
-    "opus",
-    "m4a",
-    "mp4",
-    "aac",
-    "alac",
-    "wma",
-    "aiff",
-    "webm",
-    "ac3",
-}
+saved_components = [] # List of components that should have their states saved ~ For presets
 
-# List of components that should have their states saved
-saved_components = []
 
 # Custom Pretraineds
-pretraineds_custom_path = os.path.join(
-    now_dir, "rvc", "models", "pretraineds", "custom"
-)
-
+pretraineds_custom_path = os.path.join(now_dir, "rvc", "models", "pretraineds", "custom")
 pretraineds_custom_path_relative = os.path.relpath(pretraineds_custom_path, now_dir)
-
-custom_embedder_root = os.path.join(
-    now_dir, "rvc", "models", "embedders", "embedders_custom"
-)
+# Custom embedders
+custom_embedder_root = os.path.join(now_dir, "rvc", "models", "embedders", "embedders_custom")
 custom_embedder_root_relative = os.path.relpath(custom_embedder_root, now_dir)
+# Training presets
+presets_path = os.path.join(now_dir, 'assets', 'training_presets')
+presets_path_relative = os.path.relpath(presets_path, now_dir)
 
-os.makedirs(custom_embedder_root, exist_ok=True)
+# Ensure dirs existence
 os.makedirs(pretraineds_custom_path_relative, exist_ok=True)
+os.makedirs(custom_embedder_root, exist_ok=True)
+os.makedirs(presets_path, exist_ok=True)
 
 
 def get_pretrained_list(suffix):
@@ -67,7 +52,6 @@ def get_pretrained_list(suffix):
         for filename in filenames
         if filename.endswith(".pth") and suffix in filename
     ]
-
 
 pretraineds_list_d = get_pretrained_list("D")
 pretraineds_list_g = get_pretrained_list("G")
@@ -90,12 +74,11 @@ def get_datasets_list():
     return [
         dirpath
         for dirpath, _, filenames in os.walk(datasets_path_relative)
-        if any(filename.endswith(tuple(sup_audioext)) for filename in filenames)
+        if any(filename.endswith(tuple(supported_audio_ext)) for filename in filenames)
     ]
 
 def refresh_datasets():
     return {"choices": sorted(get_datasets_list()), "__type__": "update"}
-
 
 # Model Names
 models_path = os.path.join(now_dir, "logs")
@@ -129,21 +112,21 @@ def get_embedder_custom_list():
 def refresh_custom_embedder_list():
     return {"choices": sorted(get_embedder_custom_list()), "__type__": "update"}
 
+# Retrieve presets
+def get_presets_list():
+    return [os.path.splitext(s)[0] for s in os.listdir(presets_path) if s.endswith('.json')]
+
 # Drop Model
 def save_drop_model(dropbox):
     if ".pth" not in dropbox:
-        gr.Info(
-            "The file you dropped is not a valid pretrained file. Please try again."
-        )
+        gr.Info("The file you dropped is not a valid pretrained file. Please try again.")
     else:
         file_name = os.path.basename(dropbox)
         pretrained_path = os.path.join(pretraineds_custom_path_relative, file_name)
         if os.path.exists(pretrained_path):
             os.remove(pretrained_path)
         shutil.copy(dropbox, pretrained_path)
-        gr.Info(
-            "Click the refresh button to see the pretrained file in the dropdown menu."
-        )
+        gr.Info("Click the refresh button to see the pretrained file in the dropdown menu.")
     return None
 
 # Drop Dataset
@@ -153,7 +136,7 @@ def save_drop_dataset_audio(dropbox, dataset_name):
         return None, None
     else:
         file_extension = os.path.splitext(dropbox)[1][1:].lower()
-        if file_extension not in sup_audioext:
+        if file_extension not in supported_audio_ext:
             gr.Info("The file you dropped is not a valid audio file. Please try again.")
         else:
             dataset_name = format_title(dataset_name)
@@ -280,11 +263,6 @@ def auto_enable_checkpointing():
     except:
         return False
 
-presets_path = os.path.join(now_dir, 'assets', 'training_presets')
-
-def get_presets_list():
-    return [os.path.splitext(s)[0] for s in os.listdir(presets_path) if s.endswith('.json')]
-
 # Init state for certain options.
 initial_sample_rate_choices = ["32000", "40000", "48000"]
 initial_sample_rate = "48000"
@@ -345,7 +323,7 @@ def train_tab():
                 )
                 architecture = gr.Radio(
                     label="Architecture",
-                    info="Choose the model architecture:\n- **RVC (V2): Default/OG-Architecture** - Compatible with all clients.\n- **Fork/Applio: OG-Arch's discs + RefineGAN** - Only for this Fork or Applio ( Experimental. )\n- **Fork: RingFormer-Architecture** - Only for this Fork ( Exclusive. )",
+                    info="Choose the model architecture:\n- **RVC (V2):ㅤDefault/OG-Architecture - Compatible with all clients.**\n- **Fork/Applio:ㅤOG-Arch's discs + RefineGAN** - Only for this Fork or Applio **( Experimental. )** \n- **Fork:ㅤRingFormer-Architecture** - Only for this Fork **( Exclusive. )**",
                     choices=architecture_choices,
                     value="RVC",
                     interactive=True,
@@ -355,7 +333,7 @@ def train_tab():
                 vocoder_arch = gr.State("hifi_mrf_refine")
                 optimizer = gr.Radio(
                     label="Optimizer",
-                    info="Choose an optimizer used in training:\n- **AdamW_BF16:** Good and reliable. ( BF16 ver. with error-correction and kahan summation ) \n- **AdamW:** Normal AdamW. ( **Use the BF16 version unless you train in FP32-only or FP16** ) \n- **RAdam:** Rectified Adam. ( **Can help** with early instability - **Most likely slower convergence** ) \n- **Ranger21:** AdamW + LookAhead and few more extras. ( **Most likely unstable** ) \n- **DiffGrad:** An optimizer with CNN in mind. ( **Probs** a good AdamW alternative - **For finetuning** ) \n- **Prodigy:** A self-tuning optimizer. Lr will adapt automatically ( **Don't touch the lr** )",
+                    info="Choose an optimizer used in training: \n ( If unsure, just leave it as it is. ) \n- **AdamW_BF16:** Good and reliable. ( BF16 ver. with error-correction and kahan summation ) \n- **AdamW:** Normal AdamW. ( **Use the BF16 version unless you train in FP32-only or FP16** ) \n- **RAdam:** Rectified Adam. ( **Can help** with early instability - **Most likely slower convergence** ) \n- **Ranger21:** AdamW + LookAhead and few more extras. ( **Most likely unstable** ) \n- **DiffGrad:** An optimizer with CNN in mind. ( **Probs** a good AdamW alternative - **For finetuning** ) \n- **Prodigy:** A self-tuning optimizer. Lr will adapt automatically ( **Don't touch the lr** )",
                     choices=initial_optimizer_choices,
                     value=initial_optimizer,
                     interactive=True,
@@ -386,7 +364,7 @@ def train_tab():
         ):
             with gr.Row():
                 with gr.Column():
-                    cpu_cores = gr.Slider(
+                    cpu_threads = gr.Slider(
                         1,
                         min(cpu_count(), 192),  # max 192 parallel processes
                         min(cpu_count(), 192),
@@ -394,12 +372,12 @@ def train_tab():
                         label="CPU Threads",
                         info="The number of CPU threads used in the extraction process. \n By default, it is set to the maximum number of threads available on your CPU. \n ( Which is recommended in most cases. )",
                         interactive=True,
-                        key='cpu_cores'
+                        key='cpu_threads'
                     )
                 with gr.Column():
                     extract_gpu = gr.Textbox(
-                        label="GPU Number",
-                        info="Specify the number of GPUs you wish to utilize for extracting by entering them separated by hyphens (-).",
+                        label="GPU ID",
+                        info="Specify the number of GPUs you wish to utilize for extracting by entering their ID separated by hyphens (-). \n i.e.: 0-1-2  ( for 3 gpus)",
                         placeholder="0 to ∞ separated by -",
                         value=str(get_number_of_gpus()),
                         interactive=True,
@@ -573,7 +551,7 @@ def train_tab():
                     model_name,
                     dataset_path,
                     sampling_rate,
-                    cpu_cores,
+                    cpu_threads,
                     cut_preprocess,
                     process_effects,
                     noise_reduction,
@@ -661,7 +639,7 @@ def train_tab():
             inputs=[
                 model_name,
                 f0_method,
-                cpu_cores,
+                cpu_threads,
                 extract_gpu,
                 sampling_rate,
                 vocoder_arch,
@@ -693,7 +671,7 @@ def train_tab():
                 label="Saving frequency",
                 info="Determines the saving frequency of epochs. \n For example: Saving every 5th epoch.",
                 interactive=True,
-                key='save_every_epoch'
+                key='epoch_save_frequency'
             )
             total_epoch_count = gr.Slider(
                 1,
@@ -703,7 +681,7 @@ def train_tab():
                 label="Total Epochs",
                 info="Specifies the overall quantity of epochs for the model training process.",
                 interactive=True,
-                key='total_epoch'
+                key='total_epoch_count'
             )
         with gr.Accordion("Advanced Settings for training", open=False):
             with gr.Row():
@@ -713,14 +691,14 @@ def train_tab():
                         info="Don't disable it unless you need each 'G' and 'D' model saved every epoch. \n( It has it's use for pretrains creation, but not for finetuning. )",
                         value=True,
                         interactive=True,
-                        key='save_only_latest'
+                        key='save_only_latest_net_models'
                     )
                     save_weight_models = gr.Checkbox(
                         label="Save weight models",
                         info="Keep it enabled, else the small ' weight models '( actual voice models ) won't be saved.",
                         value=True,
                         interactive=True,
-                        key='save_every_weights'
+                        key='save_weight_models'
                     )
                     pretrained = gr.Checkbox(
                         label="Pretrained",
@@ -748,23 +726,22 @@ def train_tab():
                         info="Enables memory-efficient training. \n This reduces the vram usage in exchange for slower training speed.",
                         value=auto_enable_checkpointing,
                         interactive=True,
-                        key='checkpointing'
+                        key='use_checkpointing'
                     )
-                    ### Disabled. Might come up with some better LoRA like solutions in future.
-                    # lora_finetuning = gr.Checkbox(
-                        # label="LoRA finetuning",
-                        # info="LoRA ( Low-Rank Adaptation ) finetuning. \n Potentially faster results with much smaller TextEncoder overfitting risk.",
-                        # value=False,
-                        # interactive=True,
-                    # )
-                    # lora_rank = gr.Radio(
-                        # label="Rank for LoRA",
-                        # info="**Higher Rank allows the model to capture more detail and complexity from your dataset.** \n Generally, **32 is a decent starting point** ( or **16 for smaller / less complex datasets** ). \n **In a short: Rank directly controls LoRA adapter's capacity.**",
-                        # choices=[16, 32, 64, 128, 256],
-                        # value=32,
-                        # visible=False,
-                        # interactive=True,
-                    # )
+                    use_validation = gr.Checkbox(
+                        label="Enable hold-out validation",
+                        info="**Requires carefully handled dataset!**",
+                        value=False,
+                        interactive=True,
+                        key='use_validation'
+                    )
+                    double_d_update = gr.Checkbox(
+                        label="Double-update strategy for Discriminator",
+                        info="Makes it so the Discriminator is being updated twice per step. \n Disabled by default.",
+                        value=False,
+                        interactive=True,
+                        key='double_d_update'
+                    )
                 with gr.Column():
                     use_tf32 = gr.Checkbox(
                         label="use 'TF32' precision",
@@ -789,7 +766,7 @@ def train_tab():
                     )
                     spectral_loss = gr.Radio(
                         label="Spectral loss",
-                        info="- **L1 Mel Loss** - L1-type mel spectrogram loss; Standard and safe default. \n- **Multi-Scale Mel Loss** - Mel spectrogram loss that utilizes multiple-scales. \n- **Multi-Res STFT Loss** - STFT spectrogram based loss that utilizes multiple-resolutions; EXPERIMENTAL. ",
+                        info="- **L1 Mel Loss:** Standard L1 mel spectrogram loss - **Safe default.** \n- **Multi-Scale Mel Loss:** Mel spectrogram loss that utilizes multiple-scales - **Results vary.** \n- **Multi-Res STFT Loss:** STFT Spec. based loss that utilizes multiple-resolutions - **EXPERIMENTAL.** ",
                         choices=["L1 Mel Loss", "Multi-Scale Mel Loss", "Multi-Res STFT Loss"],
                         value="L1 Mel Loss",
                         interactive=True,
@@ -797,7 +774,7 @@ def train_tab():
                     )
                     lr_scheduler = gr.Radio(
                         label="Learning rate scheduler",
-                        info="exp decay: decays the lr exponentially - safe default. \n cosine annealing: cosine annealing schedule - optional alternative. \n none: no scheduler - For debugging or developing. ",
+                        info="- **exp decay:** Decays the lr exponentially - **Safe default.** \n- **cosine annealing:** Cosine annealing schedule - **Optional alternative.** \n- **none:** No scheduler - **For debugging or developing.**",
                         choices=["exp decay", "cosine annealing", "none"],
                         value="exp decay",
                         interactive=True,
@@ -812,19 +789,23 @@ def train_tab():
                         visible=True,
                         key='exp_decay_gamma'
                     )
-                    use_validation = gr.Checkbox(
-                        label="Enable hold-out validation",
-                        info="Enabled by default. **Requires carefully handled dataset!**",
+                    use_kl_annealing = gr.Checkbox(
+                        label="Use KL loss annealing",
+                        info="Enables cyclic KL loss annealing for training. \n **Might potentially** mitigate overfitting on smaller datasets and generally should help with convergence. \n **Experimental**",
                         value=False,
                         interactive=True,
-                        key='use_validation'
+                        key='use_kl_annealing'
                     )
-                    double_d_update = gr.Checkbox(
-                        label="Double-update strategy for Discriminator",
-                        info="Makes it so the Discriminator is being updated twice per step. \n Disabled by default.",
-                        value=False,
+                    kl_annealing_cycle_duration = gr.Slider(
+                        1,
+                        100,
+                        3,
+                        step=1,
+                        label="KL annealing cycle duration",
+                        info="Determines the duration of each repeating annealing cycle. \n Limited testing showed 3 epochs is the most optimal, **but you can experiment for yourself**. \n **( Duration in epochs )**",
                         interactive=True,
-                        key='double_d_update'
+                        visible=False,
+                        key='kl_annealing_cycle_duration'
                     )
             with gr.Column():
                 custom_pretrained = gr.Checkbox(
@@ -927,27 +908,6 @@ def train_tab():
                             key='custom_lr_d'
                         )
 
-                use_kl_annealing = gr.Checkbox(
-                    label="Use KL loss annealing",
-                    info="Experimental. Enables cyclic KL loss annealing for training. Helps to not overfit on smaller datasets and should generally help with convergence.",
-                    value=False,
-                    interactive=True,
-                    key='use_kl_annealing'
-                )
-
-                with gr.Column(visible=False) as kl_annealing_settings:
-                    with gr.Accordion("KL annealing settings"):
-                        kl_annealing_period = gr.Slider(
-                            1,
-                            100,
-                            3,
-                            step=1,
-                            label="Annealing period (epochs)",
-                            info="Limited testing showed 3 epochs is the most optimal, but you can experiment for yourself",
-                            interactive=True,
-                            key='kl_annealing_period'
-                        )
-
                 index_algorithm = gr.Radio(
                     label="Index Algorithm",
                     info="KMeans is a clustering algorithm that divides the dataset into K clusters. This setting is particularly useful for large datasets.",
@@ -1013,11 +973,11 @@ def train_tab():
                     exp_decay_gamma,
                     use_validation,
                     double_d_update,
+                    use_kl_annealing,
+                    kl_annealing_cycle_duration,
                     use_custom_lr,
                     custom_lr_g,
-                    custom_lr_d,
-                    use_kl_annealing,
-                    kl_annealing_period
+                    custom_lr_d
                 ],
                 outputs=[train_output_info],
             )
@@ -1104,9 +1064,6 @@ def train_tab():
                         "__type__": "update",
                     }
 
-            # def toggle_lora_rank(lora_finetuning):
-                # return gr.update(visible=lora_finetuning)
-
             def download_prerequisites():
                     gr.Info(
                         "Checking for prerequisites with pitch guidance... Missing files will be downloaded. If you already have them, this step will be skipped."
@@ -1179,7 +1136,7 @@ def train_tab():
             
             saved_components.extend([
                 # Model settings
-                architecture, optimizer, vocoder, sampling_rate, cpu_cores, extract_gpu,
+                architecture, optimizer, vocoder, sampling_rate, cpu_threads, extract_gpu,
 
                 # Preprocessing
                 dataset_path, loading_resampling, normalization_mode,
@@ -1192,15 +1149,15 @@ def train_tab():
                 embedder_model_custom,
 
                 # Training
-                batch_size, save_every_epoch, total_epoch,
-                save_only_latest, save_every_weights, pretrained,
+                batch_size, epoch_save_frequency, total_epoch_count,
+                save_only_latest_net_models, save_weight_models, pretrained,
                 cleanup, cache_dataset_in_gpu, use_checkpointing,
                 use_tf32, use_benchmark, use_deterministic, spectral_loss,
                 lr_scheduler, exp_decay_gamma, use_validation,
                 double_d_update, custom_pretrained, g_pretrained_path,
                 d_pretrained_path, multiple_gpu, training_gpu, use_warmup,
                 warmup_duration, use_custom_lr, custom_lr_g,
-                custom_lr_d, use_kl_annealing, kl_annealing_period,
+                custom_lr_d, use_kl_annealing, kl_annealing_cycle_duration,
                 index_algorithm
             ])
 
@@ -1302,11 +1259,6 @@ def train_tab():
                 inputs=[pretrained, custom_pretrained],
                 outputs=[custom_pretrained, pretrained_custom_settings],
             )
-            # lora_finetuning.change(
-                # fn=toggle_lora_rank,
-                # inputs=[lora_finetuning],
-                # outputs=[lora_rank],
-            # )
             custom_pretrained.change(
                 fn=toggle_visible,
                 inputs=[custom_pretrained],
@@ -1335,7 +1287,7 @@ def train_tab():
             use_kl_annealing.change(
                 fn=toggle_visible,
                 inputs=[use_kl_annealing],
-                outputs=[kl_annealing_settings]
+                outputs=[kl_annealing_cycle_duration]
             )
             lr_scheduler.change(
                 fn=toggle_visible_gamma,
