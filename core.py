@@ -537,11 +537,11 @@ def run_train_script(
     exp_decay_gamma: str = "0.999875",
     use_validation: bool = True,
     double_d_update: bool = False,
+    use_kl_annealing: bool = False,
+    kl_annealing_duration: int = 3
     use_custom_lr: bool = False,
     custom_lr_g: float = 1e-4,
     custom_lr_d: float = 1e-4,
-    use_kl_annealing: bool = False,
-    kl_annealing_period: int = 3
     
 ):
     global training_process
@@ -595,11 +595,11 @@ def run_train_script(
                 exp_decay_gamma,
                 use_validation,
                 double_d_update,
+                use_kl_annealing,
+                kl_annealing_duration,
                 use_custom_lr,
                 custom_lr_g,
-                custom_lr_d,
-                use_kl_annealing,
-                kl_annealing_period
+                custom_lr_d
             ],
         ),
     ]
@@ -2187,7 +2187,7 @@ def parse_arguments():
     train_parser.add_argument(
         "--warmup_duration",
         type=int,
-        help="Duration of warmup phase (Measured in epochs).",
+        help="Duration of warmup phase (in epochs).",
         choices=range(1, 1000),
         default=10,
     )
@@ -2249,6 +2249,19 @@ def parse_arguments():
         choices=[True, False],
         help="Whether you wanna use double-update strategy for Discriminator.",
         default=False,
+    )
+    train_parser.add_argument(
+        "--use_kl_annealing",
+        type=lambda x: bool(strtobool(x)),
+        choices=[True, False],
+        help="Whether you wanna use kl annealing.",
+        default=False,
+    )
+    train_parser.add_argument(
+        "--kl_annealing_duration",
+        type=int,
+        help="Duration of kl annealing phase (in epochs).",
+        default=3,
     )
     train_parser.add_argument(
         "--use_custom_lr",
