@@ -36,12 +36,14 @@ einop
 transformers==4.44.2
 nnaudio==0.3.3
 ring-attention-pytorch @ https://github.com/codename0og/codename-essentials/raw/refs/heads/main/ring_attention_pytorch-0.5.17-py3-none-any.whl
-triton==3.2.0
+triton==3.3.1
+peft==0.17.1
 
 # Visualization and UI
 matplotlib==3.7.2
 tensorboard
 gradio==5.23.1
+local_attention==1.11.2
 
 # Miscellaneous utilities
 tensorboardX
@@ -50,3 +52,4 @@ pypresence
 beautifulsoup4
 flask
 psutil==7.0.0
+zstandard

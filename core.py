@@ -2692,6 +2692,7 @@ def main():
                 pretraineds_hifigan=args.pretraineds_hifigan,
                 models=args.models,
                 exe=args.exe,
+                smartcutter=args.smartcutter
             )
         elif args.mode == "audio_analyzer":
             run_audio_analyzer_script(
