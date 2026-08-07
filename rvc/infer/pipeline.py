@@ -16,6 +16,7 @@ now_dir = os.getcwd()
 sys.path.append(now_dir)
 
 from rvc.lib.predictors.f0 import CREPE, RMVPE, FCPE
+from rvc.lib.utils import extract_features
 
 import logging
 
@@ -319,11 +320,7 @@ class Pipeline:
             feats = feats.view(1, -1).to(self.device)
 
             # extract features with contentvec on audio0
-            feats = model(feats)["last_hidden_state"]
-
-            feats = (
-                model.final_proj(feats[0]).unsqueeze(0) if version == "v1" else feats
-            )
+            feats = extract_features(model, feats, version)
 
             # make a copy for pitch guidance and protection
             feats0 = feats.clone() if pitch_guidance else None

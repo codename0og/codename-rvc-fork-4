@@ -110,12 +110,6 @@ def extract_model(
                 hps.model.gen_istft_hop_size,
             ]
 
-        if vocoder == "APEX-GAN":
-            opt["apex_gan_istft"] = [
-                hps.model.gen_istft_n_fft,
-                hps.model.gen_istft_hop_size,
-            ]
-
         # Since fork uses new API for weight norm ( parametrizations )
         # and mainline RVC ( Original ), W-okada and such rely on old API, we're performing keys conversion.
         #

@@ -13,7 +13,7 @@ import json
 now_dir = os.getcwd()
 sys.path.append(os.path.join(now_dir))
 
-from rvc.lib.utils import load_audio_16k, load_embedding
+from rvc.lib.utils import load_audio_16k, load_embedder_model, extract_features
 from rvc.train.extract.preparing_files import generate_config, generate_filelist
 from rvc.lib.predictors.f0 import CREPE, RMVPE, FCPE
 from rvc.configs.config import Config
@@ -123,7 +123,8 @@ def run_pitch_extraction(files, devices, f0_method, threads):
 def process_file_embedding(
     files, embedder_model, embedder_model_custom, device_num, device, n_threads
 ):
-    model = load_embedding(embedder_model, embedder_model_custom).to(device).float()
+    model, do_normalize = load_embedder_model(embedder_model, embedder_model_custom)
+    model = model.to(device).float()
     model.eval()
     n_threads = max(1, n_threads)
 
@@ -134,7 +135,7 @@ def process_file_embedding(
         feats = torch.from_numpy(load_audio_16k(wav_file_path)).to(device).float()
         feats = feats.view(1, -1)
         with torch.no_grad():
-            result = model(feats)["last_hidden_state"]
+            result = extract_features(model, feats, "v2", do_normalize=do_normalize)
         feats_out = result.squeeze(0).float().cpu().numpy()
         if not np.isnan(feats_out).any():
             np.save(out_file_path, feats_out, allow_pickle=False)

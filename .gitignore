@@ -43,7 +43,6 @@ rvc/models/embedders/spin_v2/pytorch_model.bin
 rvc/models/embedders/contentvec/pytorch_model.bin
 rvc/models/embedders/spin_v1/config.json
 rvc/models/embedders/spin_v2/config.json
-rvc/models/embedders/contentvec/config.json
 rvc/models/smartcutter/
 rvc/lib/algorithm/generators/Vocoder_Experiments
 rvc/train/preprocess/silero_vad

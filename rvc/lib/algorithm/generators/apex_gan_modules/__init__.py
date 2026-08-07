@@ -10,5 +10,9 @@ from .snake_fused_triton_phase import snake_kaiming_normal_
 from .fgss_geosaw_fused import FusedGeoSaw
 from .pcph_dirichlet_fused import FusedDirichlet
 
+# Time-varying all-pole (LPC) filter machinery
+from .tvlpc_fused import TVLPC, levinson_durbin, levinson_durbin_fused, lpc_forward
+
 # Misc / Utilities
 from .PchipF0UpsamplerTorch import PchipF0UpsamplerTorch
+from .stft import TorchSTFT

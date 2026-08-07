@@ -32,26 +32,6 @@ LRELU_SLOPE = 0.1
 def get_padding(kernel_size, dilation=1):
     return int((kernel_size*dilation - dilation)/2)
 
-
-def stft(x, fft_size, hop_size, win_length, window):
-    """Perform STFT and convert to magnitude spectrogram.
-    Args:
-        x (Tensor): Input signal tensor (B, T).
-        fft_size (int): FFT size.
-        hop_size (int): Hop size.
-        win_length (int): Window length.
-        window (str): Window function type.
-    Returns:
-        Tensor: Magnitude spectrogram (B, #frames, fft_size // 2 + 1).
-    """
-    x_stft = torch.stft(x, fft_size, hop_size, win_length, window)
-    real = x_stft[..., 0]
-    imag = x_stft[..., 1]
-
-    # NOTE(kan-bayashi): clamp is needed to avoid nan or inf
-    return torch.sqrt(torch.clamp(real ** 2 + imag ** 2, min=1e-7)).transpose(2, 1)
-
-
 class DWT_1D(nn.Module):
     def __init__(self, pad_type='reflect', wavename='haar',
                  stride=2, in_channels=1, out_channels=None, groups=None,
@@ -124,7 +104,7 @@ class DiscriminatorR(nn.Module):
         self.lrelu_slope = 0.1
         self.d_mult = 1
         n_fft, hop_length, win_length = self.resolution
-        self.register_buffer("window", torch.hann_window(win_length), persistent=False)
+        self.register_buffer("window", torch.ones(win_length), persistent=False)
 
         self.convs = nn.ModuleList(
             [
@@ -170,6 +150,26 @@ class DiscriminatorR(nn.Module):
             nn.Conv2d(int(32 * self.d_mult), 1, (3, 3), padding=(1, 1))
         )
 
+
+    def spectrogram(self, x: torch.Tensor) -> torch.Tensor:
+        n_fft, hop_length, win_length = self.resolution
+
+        p = (n_fft - hop_length) // 2
+        x = F.pad(x, (p, p), mode="reflect").squeeze(1)
+
+        x = torch.stft(
+            x,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            win_length=win_length,
+            window=self.window, 
+            center=False,
+            return_complex=True,
+        )
+
+        return torch.abs(x)
+
+
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         fmap = []
 
@@ -184,26 +184,6 @@ class DiscriminatorR(nn.Module):
         x = torch.flatten(x, 1, -1)
 
         return x, fmap
-
-    def spectrogram(self, x: torch.Tensor) -> torch.Tensor:
-        n_fft, hop_length, win_length = self.resolution
-        x = F.pad(
-            x,
-            (int((n_fft - hop_length) / 2), int((n_fft - hop_length) / 2)),
-            mode="reflect",
-        )
-        x = x.squeeze(1)
-        x = torch.stft(
-            x,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            win_length=win_length,
-            window=self.window,
-            center=False,
-            return_complex=True,
-        )
-
-        return torch.abs(x)
 
 
 class MultiResolutionDiscriminator(nn.Module):

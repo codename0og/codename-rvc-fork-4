@@ -9,6 +9,10 @@ import re
 import unicodedata
 import wget
 import pyloudnorm as pyln
+import torch
+import torch.nn.functional as F
+
+from transformers import AutoFeatureExtractor
 
 import logging
 import warnings
@@ -24,51 +28,6 @@ sys.path.append(now_dir)
 
 base_path = os.path.join(now_dir, "rvc", "models", "formant", "stftpitchshift")
 stft = base_path + ".exe" if sys.platform == "win32" else base_path
-
-# Not used anymore. All logic contained in the ' preprocess.py '
-def get_loudness_and_peak(audio: np.ndarray, sample_rate: int):
-    """
-    Measures the integrated loudness and true peak of an audio signal in a single pass.
-
-    Args:
-        audio (np.ndarray): The input audio signal as a NumPy array (np.float32).
-        sample_rate (int): The sample rate of the audio.
-
-    Returns:
-        tuple: A tuple containing (integrated_loudness, true_peak).
-    """
-    meter = pyln.Meter(sample_rate)
-    loudness = meter.integrated_loudness(audio)
-    true_peak = 20 * np.log10(np.max(np.abs(audio))) # Calculate true peak manually
-    return loudness, true_peak
-
-# Not used anymore. All logic contained in the ' preprocess.py '
-def loudness_normalize_audio(audio: np.ndarray, sample_rate: int, target_lufs: float = -23.0) -> np.ndarray:
-    """
-    Normalizes the perceived loudness of an audio signal to a target LUFS value.
-
-    Args:
-        audio (np.ndarray): The input audio signal as a NumPy array (np.float32).
-        sample_rate (int): The sample rate of the audio.
-        target_lufs (float): The desired loudness level in LUFS.
-
-    Returns:
-        np.ndarray: The loudness-normalized audio signal.
-    """
-    try:
-        meter = pyln.Meter(sample_rate, block_size=0.200) # True Peak Meter with 200ms blocks
-        loudness = meter.integrated_loudness(audio)
-        normalized_audio = pyln.normalize.loudness(audio, loudness, target_lufs)
-
-        # Safety for wrong LUFS
-        if np.abs(normalized_audio).max() > 1.0:
-            return None
-
-        return normalized_audio.astype(np.float32)
-    except Exception as e:
-        print(f"Loudness normalization failed: {e}")
-        return audio
-
 
 
 def load_audio_16k(file):
@@ -206,41 +165,33 @@ def format_title(title):
     return formatted_title
 
 
-def load_embedding(embedder_model, custom_embedder=None):
-    from transformers import HubertModel
-    from torch import nn
+from transformers import HubertModel
+from torch import nn
 
+
+class HubertModelWithFinalProj(HubertModel):
+    def __init__(self, config):
+        super().__init__(config)
+        self.final_proj = nn.Linear(config.hidden_size, config.classifier_proj_size)
+
+
+def load_embedder_model(embedder_model, custom_embedder=None):
     logging.getLogger("transformers").setLevel(logging.ERROR)
     logging.getLogger("torch").setLevel(logging.ERROR)
-
-    class HubertModelWithFinalProj(HubertModel):
-        def __init__(self, config):
-            super().__init__(config)
-            self.final_proj = nn.Linear(config.hidden_size, config.classifier_proj_size)
-
 
     embedder_root = os.path.join(now_dir, "rvc", "models", "embedders")
     embedding_list = {
         "contentvec": os.path.join(embedder_root, "contentvec"),
         "spin_v1": os.path.join(embedder_root, "spin_v1"),
         "spin_v2": os.path.join(embedder_root, "spin_v2"),
-        "chinese-hubert-base": os.path.join(embedder_root, "chinese_hubert_base"),
-        "japanese-hubert-base": os.path.join(embedder_root, "japanese_hubert_base"),
-        "korean-hubert-base": os.path.join(embedder_root, "korean_hubert_base"),
     }
 
     online_embedders = {
         "contentvec": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/contentvec/pytorch_model.bin",
-        "chinese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/chinese_hubert_base/pytorch_model.bin",
-        "japanese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/japanese_hubert_base/pytorch_model.bin",
-        "korean-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/korean_hubert_base/pytorch_model.bin",
     }
 
     config_files = {
         "contentvec": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/contentvec/config.json",
-        "chinese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/chinese_hubert_base/config.json",
-        "japanese-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/japanese_hubert_base/config.json",
-        "korean-hubert-base": "https://huggingface.co/IAHispano/Applio/resolve/main/Resources/embedders/korean_hubert_base/config.json",
     }
 
     if embedder_model == "custom":
@@ -258,18 +209,67 @@ def load_embedding(embedder_model, custom_embedder=None):
         bin_file = os.path.join(model_path, "pytorch_model.bin")
         json_file = os.path.join(model_path, "config.json")
     else:
+        if embedder_model not in embedding_list:
+            print(f"Embedder not found: {embedder_model}, using contentvec")
+            embedder_model = "contentvec"
         model_path = embedding_list[embedder_model]
         bin_file = os.path.join(model_path, "pytorch_model.bin")
         json_file = os.path.join(model_path, "config.json")
         os.makedirs(model_path, exist_ok=True)
         if not os.path.exists(bin_file):
-            url = online_embedders[embedder_model]
-            print(f"Downloading {url} to {model_path}...")
-            wget.download(url, out=bin_file)
+            url = online_embedders.get(embedder_model)
+            if url is not None:
+                print(f"Downloading {url} to {model_path}...")
+                wget.download(url, out=bin_file)
         if not os.path.exists(json_file):
-            url = config_files[embedder_model]
-            print(f"Downloading {url} to {model_path}...")
-            wget.download(url, out=json_file)
+            url = config_files.get(embedder_model)
+            if url is not None:
+                print(f"Downloading {url} to {model_path}...")
+                wget.download(url, out=json_file)
 
-    models = HubertModelWithFinalProj.from_pretrained(model_path)
-    return models
+    model = HubertModelWithFinalProj.from_pretrained(model_path)
+
+    do_normalize = False
+    try:
+        fe = AutoFeatureExtractor.from_pretrained(model_path)
+        do_normalize = getattr(fe, "do_normalize", False)
+    except Exception:
+        pass
+
+    return model, do_normalize
+
+
+def extract_features(model, source, version, do_normalize=False):
+    """Extract HuBERT features for RVC inference/training.
+
+    For v1 (256-D): extracts layer 9 hidden states, then applies final_proj.
+    For v2 (768-D): uses the last hidden state directly.
+
+    If do_normalize is True, applies F.layer_norm to the raw waveform before
+    feeding to the model (matching what ContentVec/HuBERT expects).
+
+    Args:
+        model: HubertModelWithFinalProj instance.
+        source: Audio tensor of shape (1, num_samples).
+        version: "v1" or "v2".
+        do_normalize: Whether to apply layer normalization to the input.
+
+    Returns:
+        Tensor of shape (1, T, 256) for v1 or (1, T, 768) for v2.
+    """
+    if do_normalize:
+        source = F.layer_norm(source, source.shape)
+
+    if version == "v1":
+        outputs = model(
+            input_values=source,
+            output_hidden_states=True,
+            return_dict=True,
+        )
+        return model.final_proj(outputs.hidden_states[9])
+
+    return model(
+        input_values=source,
+        output_hidden_states=False,
+        return_dict=True,
+    ).last_hidden_state

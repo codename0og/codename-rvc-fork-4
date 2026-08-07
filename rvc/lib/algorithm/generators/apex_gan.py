@@ -5,11 +5,12 @@ from itertools import chain
 import torch
 from torch import Tensor
 import numpy as np
+from torchaudio.transforms import Resample as torch_audio_resample
 
 import torch.nn as nn
 import torch.nn.init as init
 
-from torch.nn import Conv1d, ConvTranspose1d
+from torch.nn import Conv1d, Linear
 from torch.nn.utils import remove_weight_norm
 from torch.nn.utils.parametrizations import weight_norm
 from torch.nn.utils.parametrize import is_parametrized, remove_parametrizations
@@ -17,29 +18,20 @@ from torch.nn.utils.parametrize import is_parametrized, remove_parametrizations
 import torch.nn.functional as F
 from torch.amp import autocast  # guard
 
-from rvc.lib.algorithm.generators.apex_gan_modules import Snake, snake_kaiming_normal_, snake_kaiming_uniform_
+from rvc.lib.algorithm.generators.apex_gan_modules import FusedDirichlet, TorchSTFT, PchipF0UpsamplerTorch, TVLPC, levinson_durbin_fused, lpc_forward
 
-from rvc.lib.algorithm.generators.apex_gan_modules.stft import TorchSTFT
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def get_conv1d_padding(kernel_size, dilation=1):
     return int((kernel_size * dilation - dilation) / 2)
 
-
 def apply_mask(tensor: torch.Tensor, mask: Optional[torch.Tensor]):
     return tensor * mask if mask is not None else tensor
-
 
 def remove_weight_norm_legacy_safe(module):
     if is_parametrized(module, "weight"):
         remove_parametrizations(module, "weight", leave_parametrized=True)
     else:
         remove_weight_norm(module)
-
 
 def _remove_wn_if_present(module: nn.Module) -> None:
     if any(
@@ -49,101 +41,22 @@ def _remove_wn_if_present(module: nn.Module) -> None:
     ):
         remove_weight_norm_legacy_safe(module)
 
-
-def create_ups_convtranspose1d_layer(in_channels, out_channels, kernel_size, stride):
-    m = torch.nn.ConvTranspose1d(in_channels, out_channels, kernel_size, stride,
-                                  padding=(kernel_size - stride) // 2)
-    return weight_norm(m)
-
-
 def create_resblock_conv1d_layer(channels, kernel_size, dilation, snake_init_variant='normal', init_value=None):
-    conv = nn.Conv1d(channels, channels, kernel_size, dilation=dilation,padding=get_conv1d_padding(kernel_size, dilation))
-    kind = init_value if init_value is not None else 'approx'
-
-    if snake_init_variant == 'uniform':
-        snake_kaiming_uniform_(conv.weight, kind=kind)
-    elif snake_init_variant == 'normal':
-        snake_kaiming_normal_(conv.weight, kind=kind)
-
+    conv = Conv1d(channels, channels, kernel_size, dilation=dilation, padding=get_conv1d_padding(kernel_size, dilation))
     return weight_norm(conv)
 
-
-# ---------------------------------------------------------------------------
-# Phase-only f0 controller
-# ---------------------------------------------------------------------------
-#
-# Physical motivation
-# --------------------
-# The excitation carries two structurally different kinds of information:
-#
-#   1. PERIODIC / voiced content (the fundamental sine derived from f0).
-#      This should act purely as a *phase reference* -- it tells the
-#      network WHERE in the cycle we are, not WHAT amplitude/shape the
-#      harmonics should have. Amplitude/shape must come from z.
-#
-#   2. APERIODIC / unvoiced content (breath, sibilants, UV noise).
-#      This is genuine broadband ENERGY that z realistically cannot
-#      cheaply reconstruct on its own, so it is legitimate to inject it
-#      additively, the same way the original implementation did.
-#
-# The bug being fixed here is that the old code injected BOTH as a single
-# combined, amplitude-carrying additive signal. Snake's own nonlinearity
-# (sin(alpha*x)^2) is exactly the kind of nonlinearity that can turn a
-# clean, high-amplitude sine into a full harmonic stack on its own,
-# without needing any information from z/x. That let f0 alone "explain"
-# voiced harmonic content, starving z of gradient.
-#
-# The fix: split the excitation into (a) a phase-only control signal for
-# the periodic part, injected directly into Snake's argument via the
-# angle-sum identity sin(a*x + beta) = sin(a*x)cos(beta) + cos(a*x)sin(beta),
-# and (b) a magnitude-only energy signal for the noise part, injected
-# additively as before. (cos_beta, sin_beta) is explicitly re-normalized
-# to unit norm every time it's produced, which is what structurally
-# prevents this pathway from smuggling amplitude back in -- it can only
-# ever encode a rotation.
-
-class PhaseProjector(nn.Module):
+def init_zero_bias(module: nn.Module) -> None:
+    """Zero every conv bias in the model.
     """
-    Projects a phase-only spectral reference (STFT phase of the PURE
-    voiced sine excitation -- magnitude discarded before this ever sees it)
-    down to a per-stage (cos_beta, sin_beta) pair, strided to match that
-    stage's temporal resolution.
+    if isinstance(module, (Conv1d)):
+        if module.bias is not None:
+            module.bias.data.zero_()
 
-    Output is unit-normalized, so this module can only ever encode a
-    rotation. It has no channel through which to smuggle amplitude/energy
-    into the Snake activations it conditions.
-    """
-
-    def __init__(self, in_channels: int, out_channels: int, stride: int):
-        super().__init__()
-        stride = max(int(stride), 1)
-        kernel_size = stride * 2 if stride > 1 else 1
-        padding = (stride + 1) // 2 if stride > 1 else 0
-        self.proj = nn.Conv1d(
-            in_channels, out_channels * 2,
-            kernel_size=kernel_size, stride=stride, padding=padding,
-        )
-
-    def forward(self, sine_phase: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        out = self.proj(sine_phase)
-        cos_raw, sin_raw = out.chunk(2, dim=1)
-        norm = torch.sqrt(cos_raw * cos_raw + sin_raw * sin_raw + 1e-6)
-        return cos_raw / norm, sin_raw / norm
-
-
-# ---------------------------------------------------------------------------
-# ResBlock  (extended: optional phase-only beta into the first Snake per layer)
-# ---------------------------------------------------------------------------
 
 class ResBlock(nn.Module):
     """
     A residual block module that applies a series of 1D convolutional layers
     with residual connections.
-
-    `beta`, if provided, is a (cos_beta, sin_beta) unit-norm pair that
-    phase-shifts the FIRST Snake activation in each layer (s1). The second
-    Snake (s2) is left phase-free deliberately, to keep the f0-control
-    surface area minimal and easy to isolate/ablate.
     """
     def __init__(
         self,
@@ -155,34 +68,21 @@ class ResBlock(nn.Module):
         self.convs1 = self._create_convs(channels, kernel_size, dilations)
         self.convs2 = self._create_convs(channels, kernel_size, [1] * len(dilations))
 
-        self.snakes1 = nn.ModuleList([
-            Snake(channels, init=1.0, correction=None) for _ in dilations
-        ])
-        self.snakes2 = nn.ModuleList([
-            Snake(channels, init=1.0, correction=None) for _ in dilations
-        ])
-
     @staticmethod
     def _create_convs(channels: int, kernel_size: int, dilations: Tuple[int]):
-        return nn.ModuleList([
-            create_resblock_conv1d_layer(channels, kernel_size, d, snake_init_variant='normal', init_value=1.0)
-            for d in dilations
-        ])
+        return nn.ModuleList([create_resblock_conv1d_layer(channels, kernel_size, d) for d in dilations])
 
-    def forward(self, x: torch.Tensor, x_mask: torch.Tensor = None, beta=None):
-        for conv1, conv2, s1, s2 in zip(self.convs1, self.convs2, self.snakes1, self.snakes2):
-            x_residual = x
+    def forward(self, x: torch.Tensor, x_mask: torch.Tensor = None):
+        for conv1, conv2 in zip(self.convs1, self.convs2):
+            x_residual = x # Residual store
 
-            xt = s1(x, beta=beta)
-            xt = apply_mask(xt, x_mask)
-            xt = conv1(xt)
+            xt = F.leaky_relu(x, 0.1) # Activation 1
+            xt = conv1(xt) # Conv 1
 
-            xt = s2(xt)
-            xt = apply_mask(xt, x_mask)
-            xt = conv2(xt)
+            xt = F.leaky_relu(xt, 0.1) # Activation 2
+            xt = conv2(xt) # Conv 2
 
-            x = xt + x_residual
-            x = apply_mask(x, x_mask)
+            x = xt + x_residual # Residual connection
 
         return x
 
@@ -191,405 +91,452 @@ class ResBlock(nn.Module):
             remove_weight_norm_legacy_safe(conv)
 
 
-# ---------------------------------------------------------------------------
-# Excitation synthesizer
-# ---------------------------------------------------------------------------
+class AdaIN(nn.Module):
+    """
+    Adaptive Instance Normalization as noise injection.
 
-class SineGenerator(torch.nn.Module):
-    def __init__(
-        self,
-        sampling_rate: int,
-        sine_amplitude: float = 0.1,
-    ):
+    Adds channel-wise learned Gaussian noise to features, then applies activation.
+    Acts as both a regularizer and the stochastic texture source.
+    """
+    def __init__(self, channels: int, prelu_slope_init: float = 0.2, noise_init: float = 0.1):
         super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels) * noise_init)
+        self.activation = nn.LeakyReLU(prelu_slope_init)
+        #self.activation = nn.PReLU(num_parameters=channels, init=prelu_slope_init)
 
-        self.sampling_rate = sampling_rate
-        self.sine_amplitude = sine_amplitude
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gaussian = torch.randn_like(x) * self.weight[None, :, None]
+        return self.activation(x + gaussian)
 
-    def _compute_voiced_unvoiced(self, f0: torch.Tensor):
-        return (f0 > 0.0).float()
 
-    def _generate_sine_wave(
-        self,
-        f0: torch.Tensor,
-        upsampling_factor: int,
-    ):
-        batch_size, length, _ = f0.shape
+class AdaINResBlock(nn.Module):
+    """AdaIN -> ResBlock -> AdaIN (same pattern as RefineGAN ParallelResBlock)."""
+    def __init__(self, channels, kernel_size, dilations, prelu_slope_init=0.2, noise_init=0.1):
+        super().__init__()
+        self.pre = AdaIN(channels, prelu_slope_init, noise_init)
+        self.resblock = ResBlock(channels, kernel_size, dilations)
+        self.post = AdaIN(channels, prelu_slope_init, noise_init)
 
-        upsampling_grid = torch.arange(
-            1, upsampling_factor + 1, dtype=f0.dtype, device=f0.device,
-        )
+    def forward(self, x):
+        return self.post(self.resblock(self.pre(x)))
 
-        phase = (f0 / self.sampling_rate) * upsampling_grid
+    def remove_weight_norm(self):
+        self.resblock.remove_weight_norm()
 
-        # accumulate in fp32 for numerical stability
-        phase_remainder = (torch.fmod(phase[:, :-1, -1:].float() + 0.5, 1.0) - 0.5)
-        cumulative_phase = (phase_remainder.cumsum(dim=1).fmod(1.0).to(f0.dtype))
 
-        phase += torch.nn.functional.pad(cumulative_phase, (0, 0, 1, 0))
-        phase = phase.reshape(batch_size, -1, 1)
-        phase.remainder_(1.0)
-        phase.mul_(2 * math.pi)
+def pcph_generator(
+    f0: torch.Tensor,
+    hop_length: int,
+    sample_rate: int,
+    random_init_phase: bool = False,
+    power_factor: float = 0.1,
+    epsilon: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Pseudo-Constant-Power Harmonics (PCPH) excitation signal generator.
+    Returns (signal [B,1,T_audio], f0_upsampled [B,1,T_audio]).
+    """
+    batch, _, frames = f0.size()
+    device = f0.device
 
-        torch.sin(phase, out=phase)
+    if torch.all(f0 == 0.0):
+        zeros = torch.zeros((batch, 1, frames * hop_length), device=device)
+        return zeros, zeros
 
-        return phase
+    upsampler = PchipF0UpsamplerTorch(scale_factor=hop_length).to(device)
+    f0_upsampled = upsampler(f0)
 
-    def forward(
-        self,
-        f0: torch.Tensor,
-        upsampling_factor: int,
-    ):
-        with torch.no_grad():
+    voiced_mask = (f0_upsampled > 1.0).float()
 
-            f0 = f0.unsqueeze(-1)
+    phase_increment_f64 = f0_upsampled.double() / sample_rate
+    if random_init_phase:
+        init_phase = torch.rand((1, 1), device=device, dtype=torch.float64)
+        phase_increment_f64[:, :, :1] += init_phase
 
-            sine = self._generate_sine_wave(f0, upsampling_factor)
-            sine.mul_(self.sine_amplitude)
+    # Phase for FusedDirichlet: cumulative cycles in [0, 1), unwrapped then remainder
+    phase_cycles_f64 = torch.cumsum(phase_increment_f64, dim=2)
+    phase_cycles_f64 = torch.remainder(phase_cycles_f64, 1.0).float()
 
-            # Voiced mask: nearest-neighbor upsample from (B, T, 1) to (B, T*factor, 1)
-            # f0 is already either >0 (voiced) or 0 (unvoiced) per frame, so no
-            # interpolation of values is needed — just repeat each frame hop_length times.
-            voiced_mask_lo = (f0 > 0.0).float()                   # (B, T, 1)
-            voiced = voiced_mask_lo.transpose(2, 1)               # (B, 1, T)
-            voiced = F.interpolate(voiced, scale_factor=upsampling_factor, mode='nearest')
-            voiced = voiced.transpose(2, 1)                        # (B, T*factor, 1)
+    # Dynamic harmonic count: max harmonics below Nyquist at each sample
+    safe_f0 = torch.clamp(f0_upsampled, min=1.0)
+    N = torch.floor(sample_rate / (2.0 * safe_f0))
 
-            sine.mul_(voiced)
+    # Fused kernel for PCPH (Dirichlet sines sum)
+    harmonics = FusedDirichlet.apply(phase_cycles_f64, N, epsilon)
 
-        return sine, voiced
+    # Normalization: pseudo-constant power across varying harmonic count
+    amp_scale = power_factor * torch.sqrt(2.0 / torch.clamp(N, min=1.0))
+    signal = harmonics * amp_scale * voiced_mask
+
+    return signal, f0_upsampled
 
 
 class ExcitationSynthesizer(nn.Module):
     """
-    Synthesizes the excitation source from F0.
+    HN-NSF-Style excitation synthesizer.
 
-    Returns TWO tensors:
+    Generates an excitation signal:
+    - Voiced: harmonics + weak texture noise
+    - Unvoiced: stronger noise, no harmonics
+    Sharp V/UV boundaries are enforced via a hard voicing mask.
 
-      sine_only: (B, 1, T_audio)  pure voiced sine, zero noise. This is
-                 STFT'd upstream and only its PHASE is used -- magnitude is
-                 discarded, so it cannot carry an exploitable amplitude cheat.
-      noise_only:(B, 1, T_audio)  pure noise (voiced: tiny residual noise
-                 floor; unvoiced: full aperiodic energy for breath/UV/
-                 sibilants). STFT'd upstream and decomposed into real+imag
-                 parts which scale with signal amplitude AND decorrelate
-                 across frames to prevent vertical-line artifacts.
+    Details regarding F0 contours we use:
+        - F0 predictor: RMVPE
+        - Units: Hertz (Hz)
+        - 0.0 Hz: unvoiced
+        - Voiced range (RMVPE):
+            - Minimum: ~31.77 Hz (31.772575194...)
+            - Maximum: ~2005.35 Hz (2005.352282957...)
+
+    Note:
+        F0 values are continuous (float), not quantized. RMVPE estimates
+        pitch using sub-bin interpolation in the cents domain, so fractional
+        frequencies (e.g. 196.37 Hz) are expected.
     """
     def __init__(
         self,
         sample_rate: int,
         hop_length: int = 480,
-        sine_amp: float = 0.1,
-        add_noise_std: float = 0.003,
+        random_init_phase: bool = False,
+        power_factor: float = 0.1,
+        voiced_noise_scale: float = 1.0,  # knob: voiced texture noise = voiced_noise_scale * power_factor/33 (1.0 = original)
     ):
         super().__init__()
         self.sample_rate = sample_rate
         self.hop_length = hop_length
-        self.sine_amp = sine_amp
-        self.add_noise_std = add_noise_std
+        self.random_init_phase = random_init_phase
+        self.power_factor = power_factor
+        self.voiced_noise_scale = voiced_noise_scale
 
-        self.sine_gen = SineGenerator(sample_rate, sine_amp)
-
-        self.l_linear = nn.Linear(1, 1)
-        self.l_tanh = nn.Tanh()
-
-    def forward(self, f0, upsample_factor=None):
+    def forward(self, f0, upsample_factor = None):
         hop = upsample_factor if upsample_factor is not None else self.hop_length
 
         with autocast('cuda', enabled=False):
             f0 = f0.float()
-            # fundamental harmonic, 1 sine -- PURE, no noise mixed in yet
-            harmonic_signal, voiced_mask = self.sine_gen(f0, hop)
 
-            # White noise. Voiced: tiny residual (breath-under-voice).
-            # Unvoiced: full-strength aperiodic energy (UV / breath / sibilants).
-            noise_amp = voiced_mask * self.add_noise_std + (1.0 - voiced_mask) * (self.sine_amp / 3.0)
-            noise = noise_amp * torch.randn_like(harmonic_signal)
+            with torch.no_grad():
+                harmonic_signal, f0_upsampled = pcph_generator(
+                    f0,
+                    hop_length=hop,
+                    sample_rate=self.sample_rate,
+                    random_init_phase=self.random_init_phase,
+                    power_factor=self.power_factor,
+                )
 
-            # Combined signal kept only for optional external diagnostics.
-            #combined = harmonic_signal + noise
-            #combined = self.l_tanh(self.l_linear(combined))
-            #combined = combined.to(dtype=f0.dtype)
+            # Hard voicing mask for sharp V/UV boundary decisions
+            voiced_mask = (f0_upsampled > 1.0).float()
 
-            sine_only = harmonic_signal.to(dtype=f0.dtype)
-            noise_only = noise.to(dtype=f0.dtype)
+            # HN-NSF noise: weak noise in voiced (texture), strong in unvoiced (excitation)
+            noise_std = self.voiced_noise_scale * self.power_factor / 33.0
+            noise_amp_uv = self.power_factor / 3.0
+            base_noise = torch.randn_like(harmonic_signal)
+            voiced_noise = base_noise * (noise_std * voiced_mask)
+            uv_noise = base_noise * (noise_amp_uv * (1 - voiced_mask))
 
-        return (
-            #combined.transpose(1, 2),     # (B, 1, T_audio) -- diagnostics only
-            sine_only.transpose(1, 2),    # (B, 1, T_audio) -- phase source
-            noise_only.transpose(1, 2),   # (B, 1, T_audio) -- energy source
-        )
+            # Mix: harmonics hard-gated + noise
+            #mix_output = harmonic_signal + voiced_noise + uv_noise
+            #mix_output = output.to(dtype=f0.dtype)
+            voiced_signal = (harmonic_signal + voiced_noise).to(dtype=f0.dtype)
+            uv_noise = uv_noise.to(dtype=f0.dtype)
+
+        return voiced_signal, uv_noise  # (B, 1, T_audio), (B, 1, T_audio)
+
+
+class FormantShaper(nn.Module):
+    """
+    Neural time-varying LPC (TVLPC) formant shaper.
+
+    Predicts stable PARCOR coefficients from F0, phonetic features, and speaker conditioning,
+    converts them to LPC coefficients with Levinson-Durbin, and applies a time-varying all-pole filter to the voiced excitation.
+
+    Note:
+        For streaming inference, set `self.streaming = True` and call `reset_state()`
+        at the start of each new stream to preserve the filter state across chunks and produce continuous,
+        bit-identical output to single-pass synthesis.
+    """
+    def __init__(self, gin_channels: int, in_channels: int = 192, order: int = 16, hidden: int = 64, sample_rate: int = 48000, max_parcor: float = 0.7):
+        super().__init__()
+        self.order = order
+        self.sample_rate = sample_rate
+        self.max_parcor = max_parcor
+        self.f0_net = Conv1d(1, hidden, 5, padding=2)
+        self.x_net = Conv1d(in_channels, hidden, 5, padding=2)
+        self.g_net = Linear(gin_channels, hidden) if gin_channels else None
+        self.k_head = Conv1d(hidden, order, 1)
+        init.zeros_(self.k_head.weight)
+        init.zeros_(self.k_head.bias)
+        self.streaming = False
+        self._state = None
+
+    def reset_state(self):
+        """Drop the streaming history buffer (call at stream start/switch)."""
+        self._state = None
+
+    def forward(self, x: torch.Tensor, g: torch.Tensor = None, f0: torch.Tensor = None, state: torch.Tensor = None, x_ctx: torch.Tensor = None) -> torch.Tensor:
+        # x: (B, 1, T) full-rate excitation; g: (B, gin[, 1]); f0: (B, 1, F)
+        # state: optional external contiguous (B, order) filter-history buffer (overrides the internal streaming buffer when provided).
+        # x_ctx: (B, in_channels, F) phonetic content features at frame rate (mixed in so the filter can shape vowel-appropriate formants).
+        if f0 is None:
+            return x
+        T = x.size(-1)
+
+        # Log-scale f0 (Hz -> [0,1]) so raw magnitudes don't blow up f0_net.
+        f0_n = torch.log1p(f0) / math.log1p(2000.0)
+
+        h = F.leaky_relu(self.f0_net(f0_n), 0.1)  # (B, hidden, F)
+        if x_ctx is not None:
+            h = h + F.leaky_relu(self.x_net(x_ctx), 0.1)  # phonetic context
+        if self.g_net is not None and g is not None:
+            gg = g.squeeze(-1) if g.dim() > 2 else g
+            h = h + self.g_net(gg)[:, :, None]
+
+        k = self.max_parcor * torch.tanh(self.k_head(h))  # (B, order, F) in (-0.7, 0.7)
+
+        # Interpolate PARCOR to per-sample ( smooth in time )
+        # The unit cube is convex, so every interpolated k is itself a valid PARCOR vector 
+        # and Levinson yields a stable filter at every sample; linear interpolation of `a` leaves the (non-convex)
+        # Schur stability region ~14% of the way between two stable frames.
+        K = F.interpolate(k, size=T, mode="linear", align_corners=False).transpose(1, 2)
+        # K: (B, T, order). levinson_durbin_fused runs the recursion in a fused Triton kernel
+        A = levinson_durbin_fused(K).contiguous()  # (B, T, order) = A
+
+        x1 = x.squeeze(1)
+        A = A.contiguous()
+        if state is None and self.streaming:
+            if self._state is None or self._state.device != x.device or self._state.shape != (x.size(0), self.order):
+                self._state = torch.zeros(x.size(0), self.order, device=x.device, dtype=x.dtype)
+            state = self._state
+        if state is not None:
+            y = lpc_forward(x1, A, state=state)
+        else:
+            y = TVLPC.apply(x1, A)
+        return y[:, None, :]
+
+    def remove_weight_norm(self):
+        pass
 
 
 class APEX_GAN_Generator(nn.Module):
     """
-    Spectral-output neural vocoder (APEX-GAN, HiFTNet-paradigm).
+    APEX: Adaptive Pitch EXcitation GAN vocoder.
 
-    APEX stands for:
-        A  — Adaptive harmonics  ( N scales with F0 to stay below Nyquist )
-        P  — Pyramid injection   ( Each generator stage receives a strided
-                                   version of the harmonic spectrum )
-        EX — Complex excitation  ( iSTFT-ready spectral output )
+    A neural source-filter waveform generator combining:
+        A — Adaptive harmonic excitation:
+            F0-dependent PCPH harmonic synthesis with voiced/unvoiced noise.
 
-    F0 control is injected at EVERY upsampling stage as a PHASE-ONLY signal
-    (via PhaseProjector -> phase-conditioned Snake), so it can steer WHERE
-    harmonics land but cannot by itself supply the amplitude/shape that
-    becomes the reconstructed harmonic content -- that has to come from x
-    (i.e. from z, through conv_pre / cond / the resblock convs).
+        P — Pyramid excitation injection:
+            Multi-scale excitation fusion throughout the upsampling hierarchy.
 
-    Aperiodic energy (breath / UV / sibilants) is still injected additively
-    at every stage via noise_convs, same as before -- that part of the
-    excitation is genuine energy z realistically can't invent, so there is
-    no reason to bottleneck it.
+        EX — EXpressive excitation shaping:
+            Neural TVLPC formant shaping and AdaIN residual refinement for
+            learned vocal-tract resonance and stochastic texture modeling.
 
-    Returns
-    -------
-    audio : (B, 1, T_audio)  reconstructed waveform via iSTFT
+    The generator progressively upsamples linguistic features while injecting
+    an explicit pitch-dependent excitation path conditioned by speaker
+    identity, phonetic content, and F0 to improve harmonic structure and
+    vocal timbre.
     """
 
     def __init__(
         self,
-        initial_channel,           # 192
-        resblock_kernel_sizes,     # [3, 7, 11]
-        resblock_dilation_sizes,   # [[1,3,5], [1,3,5], [1,3,5]]
-        upsample_rates,            # e.g. [12, 10]  for 48 kHz
-        upsample_initial_channel,  # 512
-        upsample_kernel_sizes,     # e.g. [24, 20]
-        gin_channels,              # 256
-        sr,
-        gen_istft_n_fft: int = 32,
-        gen_istft_hop_size: int = 4,
-        checkpointing: bool = False,   # reserved / unused
+        initial_channel,              # 192
+        resblock_kernel_sizes,        # [3, 7, 11]
+        resblock_dilation_sizes,      # [[1,3,5], [1,3,5], [1,3,5]]
+        upsample_rates,               # e.g. [12, 10, 2, 2]  for 48 kHz
+        upsample_initial_channel,     # 512
+        upsample_kernel_sizes,        # UNUSED DUE TO LINEAR INTERPOLATION
+        gin_channels,                 # 256
+        sr,                           # 24000, 32000, 40000 and 48000
+        gen_istft_n_fft: int = 24,    # UNUSED - Gets absorbed
+        gen_istft_hop_size: int = 4,  # UNUSED - Gets absorbed
+        checkpointing: bool = False,  # UNUSED - Gets absorbed
+        zero_bias_init: bool = True,  # Zero every conv bias at init
+
     ):
         super().__init__()
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
+        self.sr = sr
 
-        # Total upsampling factor across all conv-transpose stages.
-        # The full hop (frame → sample) also includes the iSTFT hop.
+        # Total upsampling factor
         self.total_ups_factor = math.prod(upsample_rates)
 
-        self.gen_istft_n_fft = gen_istft_n_fft
-        self.gen_istft_hop_size = gen_istft_hop_size
-        # How many samples does one frame expand to (conv stages + iSTFT hop)?
-        self.full_hop = self.total_ups_factor * gen_istft_hop_size
-
-        # ------------------------------------------------------------------
-        # Excitation synthesizer
-        # ------------------------------------------------------------------
         self.excitation_synthesizer = ExcitationSynthesizer(
             sample_rate=sr,
-            hop_length=self.full_hop,
-            sine_amp=0.1,
-            add_noise_std=0.003,
+            hop_length=self.total_ups_factor,
+            random_init_phase=False,
+            power_factor=0.1,
+            voiced_noise_scale=3.0, # 1.0 = power_factor/33
         )
 
-        # ------------------------------------------------------------------
-        # Pre-conv
-        # ------------------------------------------------------------------
-        self.conv_pre = weight_norm(Conv1d(initial_channel, upsample_initial_channel, 7, 1, padding=3))
+        self.conv_pre = weight_norm(Conv1d(initial_channel, upsample_initial_channel, 7, 1, padding=3)) # Pre convolution
+        self.ups = nn.ModuleList()             #  Upsamplers
+        self.downsamplers = nn.ModuleList()    #  Excitation downsamplers
+        self.exc_proj = nn.ModuleList()        #  Excitation projections
+        self.fusion_proj = nn.ModuleList()     #  Post-cat joint projections
+        self.adain_resblocks = nn.ModuleList() #  AdaIN-Wrapped ResBlocks
 
-        # ------------------------------------------------------------------
-        # Upsampler stages, per-stage injection (energy + phase), main resblocks
-        # ------------------------------------------------------------------
-        self.ups = nn.ModuleList()
-        self.noise_convs = nn.ModuleList()   # aperiodic ENERGY injection (real amplitude, legitimate)
-        self.phase_convs = nn.ModuleList()   # periodic PHASE-ONLY injection (no amplitude, f0 control)
-        self.resblocks = nn.ModuleList()
+        current_ch = upsample_initial_channel  # 512
+        stage_cumulative = 1
 
-        # STFT of the excitation signals produces (n_fft//2 + 1) magnitude/phase bins.
-        stft_bins = gen_istft_n_fft // 2 + 1
-        # noise_convs take real+imaginary concatenated (= n_fft+2 channels)
-        noise_channels = gen_istft_n_fft + 2
+        # Time-varying all-pole (LPC) formant shaper for the raw full-rate
+        # Zero-initialized -> identity at step 0.
+        self.formant_shaper = FormantShaper(
+            gin_channels=gin_channels, in_channels=initial_channel, order=16, hidden=64, sample_rate=sr
+        )
 
-        for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
-            in_ch  = upsample_initial_channel // (2 ** i)
-            out_ch = upsample_initial_channel // (2 ** (i + 1))
+        #            Stage 0            Stage 1            Stage 2            Stage 3
+        #    SR      u | cum | rate     u | cum | rate     u | cum | rate     u | cum | rate
+        #    --------------------------------------------------------------------------------
+        #    48k    12 |  12 | 1.2k    10 | 120 |  12k     2 | 240 |  24k     2 | 480 |  48k
+        #    40k    10 |  10 | 1.0k    10 | 100 |  10k     2 | 200 |  20k     2 | 400 |  40k
+        #    32k    10 |  10 | 1.0k     8 |  80 |   8k     2 | 160 |  16k     2 | 320 |  32k
+        #    24k    10 |  10 | 1.0k     6 |  60 |   6k     2 | 120 |  12k     2 | 240 |  24k
 
-            # Upsampler
-            self.ups.append(weight_norm(
-                ConvTranspose1d(in_ch, out_ch, k, u, padding=(k - u) // 2)
+        for i, u in enumerate(upsample_rates):
+            stage_cumulative *= u
+            stage_rate = int(sr * stage_cumulative // self.total_ups_factor)
+
+            out_ch = current_ch // 2          # ch per stage: 256, 128, 64, 32
+            out_ch_exc = out_ch // 4          # ch per stage: 64,  32,  16, 8
+            fusion_ch = out_ch + out_ch_exc   # cat width:    320, 160, 80,  40
+
+            # Features upsampler
+            # 4 stages: (512->256), (256->128), (128->64), (64->32)
+            self.ups.append(nn.Sequential(
+                nn.Upsample(scale_factor=u, mode="linear"),
+                weight_norm(Conv1d(current_ch, out_ch, 7, 1, padding=3))
             ))
 
-            # Stride needed to bring the excitation's STFT-frame resolution
-            # down to this stage's resolution.
-            if i + 1 < self.num_upsamples:
-                stride_f0 = math.prod(upsample_rates[i + 1:])
-            else:
-                # Last stage: excitation and x are already at the same resolution.
-                stride_f0 = 1
-
-            # Aperiodic energy injector (breath / UV / sibilants) -- additive, real amplitude.
-            # Takes [noise_mag, noise_phase * envelope] (n_fft+2 channels).
-            # Phase channels carry per-frame decorrelation AND amplitude envelope,
-            # preventing coherent comb patterns while preserving V/UV ratio.
-            if stride_f0 > 1:
-                self.noise_convs.append(Conv1d(
-                    noise_channels, out_ch,
-                    kernel_size=stride_f0 * 2,
-                    stride=stride_f0,
-                    padding=(stride_f0 + 1) // 2,
-                    bias=False,
+            # Excitation downsampler
+            if i < self.num_upsamples - 1: # Last stage is full sr rate so we skip downsampling
+                self.downsamplers.append(torch_audio_resample(
+                    orig_freq=self.sr,
+                    new_freq=stage_rate,
+                    lowpass_filter_width=64,
+                    rolloff=0.9475937167399596,
+                    resampling_method="sinc_interp_kaiser",
+                    beta=14.769656459379492,
                 ))
-            else:
-                self.noise_convs.append(Conv1d(noise_channels, out_ch, kernel_size=1, bias=False))
 
-            # Periodic phase-only f0 controller -- feeds Snake's argument, not x.
-            self.phase_convs.append(PhaseProjector(stft_bins, out_ch, stride_f0))
+            # Excitation projections: 1-channel -> 1/4 of stage width
+            self.exc_proj.append(weight_norm(Conv1d(1, out_ch_exc, 1)))
 
-            # Main resblocks
+            # Joint fusion: cat(feats, excitation) -> stage width (dense k7)
+            self.fusion_proj.append(weight_norm(Conv1d(fusion_ch, out_ch, 7, 1, padding=3)))
+
+            # AdaIN wrapped ResBlocks
             for kk, d in zip(resblock_kernel_sizes, resblock_dilation_sizes):
-                self.resblocks.append(ResBlock(out_ch, kk, d))
+                self.adain_resblocks.append(AdaINResBlock(out_ch, kk, d, noise_init=0.1))
 
-        # ------------------------------------------------------------------
-        # Post-conv: outputs (gen_istft_n_fft + 2) channels
-        #   [:n_fft//2+1]  → magnitude (will be exp'd by caller or here)
-        #   [n_fft//2+1:]  → phase     (will be sin'd by caller or here)
-        # ------------------------------------------------------------------
-        final_ch = upsample_initial_channel // (2 ** self.num_upsamples)
+            current_ch = out_ch
+
+        # Post convolution
         self.conv_post = weight_norm(
-            Conv1d(final_ch, gen_istft_n_fft + 2, 7, 1, padding=3)
+            Conv1d(current_ch, 1, 7, 1, padding=3, bias=False)
         )
 
-        # Reflection pad before final conv (matches HiFTNet)
-        self.reflection_pad = nn.ReflectionPad1d((1, 0))
-
-        # ------------------------------------------------------------------
-        # Speaker conditioning
-        # ------------------------------------------------------------------
+        # Speaker embedding conditioning
         if gin_channels != 0:
             self.cond = Conv1d(gin_channels, upsample_initial_channel, 1)
 
-        # STFT
-        self.stft = TorchSTFT(
-            filter_length=gen_istft_n_fft,
-            hop_length=gen_istft_hop_size,
-            win_length=gen_istft_n_fft,
-        )
+        # zero every conv bias
+        if zero_bias_init:
+            self.apply(init_zero_bias)
 
 
-    # ------------------------------------------------------------------
-    # Forward
-    # ------------------------------------------------------------------
+    def forward(self, x: torch.Tensor, f0: torch.Tensor, g: Optional[torch.Tensor] = None):
+        # x:  [B, 192, T]  For given SRs, frame counts: 48k, 40k, 32k, 24k ; 36f, 38f, 40f, 42f
+        # f0: [B, T]
 
-    def forward(
-        self,
-        x: torch.Tensor,                    # (B, initial_channel, T_frames)
-        f0: torch.Tensor,                   # (B, T_frames) or (B, 1, T_frames)
-        g: Optional[torch.Tensor] = None,   # (B, gin_channels, 1)
-    ) -> torch.Tensor:
-        """
-        Returns
-        -------
-        audio : (B, 1, T_audio)
-        """
+        # ---- Prepare frame-level f0 -> (B, 1, T_frames)
+        if f0.dim() == 2:
+            f0 = f0.unsqueeze(1)  # (B, 1, T_frames)
 
-        # ---- Generate excitation, split into phase-only / energy-only parts ----
-        sine_only, noise_only = self.excitation_synthesizer(f0)
+        # ---- Full-rate excitation via ExcitationSynthesizer
+        exc_voiced, uv_noise = self.excitation_synthesizer(f0)
 
-        # Pure voiced sine -> STFT -> keep PHASE, discard magnitude
-        # normalize the sine to unit peak amplitude before STFT
-        peak = sine_only.abs().amax(dim=-1, keepdim=True)  # (B, 1, 1)
-        sine_unit = sine_only / (peak + 1e-8)
-        _, sine_phase = self.stft.transform(sine_unit.squeeze(1).float())
-        sine_phase = sine_phase.to(x.dtype)
+        # ---- Mold the voiced excitation with the time-varying LPC formant shaper
+        exc_voiced = self.formant_shaper(exc_voiced, g, f0, x_ctx=x)
+        exc_full = exc_voiced + uv_noise
 
-        # Pure noise -> STFT -> mag + phase.
-        # phase channels carry per-frame incoherence (prevents comb artifacts)
-        # but raw phase has constant RMS ~1.81 regardless of signal amplitude,
-        # which destroys the V/UV amplitude ratio and lets the conv learn a
-        # coherent comb filter.
-        # Fix: pre-scale phase by the noise magnitude envelope so the conv
-        # sees both decorrelation AND amplitude structure from the start.
-        # This prevents the comb (input amplitude varies frame-to-frame)
-        # while preserving the V/UV ratio (envelope carries it).
-        noise_mag, noise_phase = self.stft.transform(noise_only.squeeze(1).float())
-        noise_mag = noise_mag.to(x.dtype)
-        noise_phase = noise_phase.to(x.dtype)
-
-        # Per-frame amplitude envelope, normalized to unit mean.
-        # Computed once (not per-stage) since it's used by all noise_convs.
-        envelope = noise_mag.mean(dim=1, keepdim=True)              # (B, 1, T_stft)
-        envelope = envelope / (envelope.mean() + 1e-8)
-
-        # Bake the envelope into phase channels before the conv sees them.
-        # Phase still varies randomly frame-to-frame (decorrelation preserved),
-        # but its scale now tracks the actual noise amplitude (V/UV preserved).
-        har_noise = torch.cat([noise_mag, noise_phase * envelope], dim=1)  # (B, n_fft+2, T_stft)
-
-        # ---- Pre-conv + speaker conditioning -----------------------------
+        # ---- Initial convolution; channels expansion + speaker conditioning
         x = self.conv_pre(x)
         if g is not None:
             x = x + self.cond(g)
 
-        # ---- Upsample stages with dual injection --------------------------
+        # ---- Upsample stages with resampled harmonic injection
         for i in range(self.num_upsamples):
-            #x = F.leaky_relu(x, negative_slope=0.1)
-            x = F.silu(x, inplace=True)
+            x = F.leaky_relu(x, negative_slope=0.1, inplace=False)
             x = self.ups[i](x)
 
-            # Reflection-pad before the last upsampler
+            # Resample full excitation to this stage's native rate
             if i == self.num_upsamples - 1:
-                x = self.reflection_pad(x)
+                exc_stage = exc_full
+            else:
+                exc_stage = self.downsamplers[i](exc_full)
 
-            # Real aperiodic energy injection (breath / UV / sibilants).
-            # The conv sees [mag, phase] for artifact prevention (phase channels
-            # break up coherent temporal patterns).
-            energy_source = self.noise_convs[i](har_noise)
-            x = x + energy_source
+            # Cat features + excitation, then jointly project to stage width
+            x = torch.cat([x, self.exc_proj[i](exc_stage)], dim=1)
+            x = self.fusion_proj[i](x)
 
-            # Phase-only f0 control for this stage's Snake activations.
-            # cos_beta/sin_beta are unit-norm by construction (see
-            # PhaseProjector) -- they can only rotate Snake's argument,
-            # never add amplitude.
-            beta = self.phase_convs[i](sine_phase)
-
-            # Main multi-kernel resblocks, phase-conditioned
+            # ResBlocks processing ( AdaIN -> ResBlock -> AdaIN )
             xs = None
             for j in range(self.num_kernels):
-                rb_out = self.resblocks[i * self.num_kernels + j](x, beta=beta)
                 if xs is None:
-                    xs = rb_out
+                    xs = self.adain_resblocks[i * self.num_kernels + j](x)
                 else:
-                    xs += rb_out
+                    xs += self.adain_resblocks[i * self.num_kernels + j](x)
             x = xs / self.num_kernels
 
-        # ---- Post-conv -------------------------
-        #x = F.leaky_relu(x, negative_slope=0.01)
-        x = F.silu(x, inplace=True)
+        # ---- Final convolution; 32ch -> 1ch ( mono waveform )
+        x = F.leaky_relu(x, negative_slope=0.01, inplace=False)
+        x = self.conv_post(x)
 
-        x = self.conv_post(x)                           # (B, n_fft+2, T_stft)
+        # Tanh
+        x = torch.tanh(x)
+        # Clamp
+        #x = torch.clamp(x, min=-1.0, max=1.0)
 
-        # ---- split into spec + phase → inverse -------------------------
-        with autocast('cuda', enabled=False):
+        return x  # (B, 1, T_audio)
 
-            n_fft = self.gen_istft_n_fft
-            x = x.float()
-            spec  = torch.exp(x[:, :n_fft // 2 + 1, :])    # magnitude (always > 0)
-            phase = torch.sin(x[:, n_fft // 2 + 1:, :])    # wrapped phase ∈ [-1, 1]
-
-            audio = self.stft.inverse(spec, phase)            # (B, 1, T_audio)
-
-        return audio #.squeeze(1)                           # (B, 1, T_audio)
-
-    # ------------------------------------------------------------------
-    # Weight-norm removal
-    # ------------------------------------------------------------------
 
     def remove_weight_norm(self):
         remove_weight_norm_legacy_safe(self.conv_pre)
         remove_weight_norm_legacy_safe(self.conv_post)
         for m in self.ups:
+            remove_weight_norm_legacy_safe(m[1])
+
+        for m in self.exc_proj:
             remove_weight_norm_legacy_safe(m)
-        for m in self.resblocks:
+
+        for m in self.fusion_proj:
+            remove_weight_norm_legacy_safe(m)
+
+        if hasattr(self, "cond_stages"):
+            for m in self.cond_stages:
+                remove_weight_norm_legacy_safe(m)
+
+        for m in self.adain_resblocks:
             m.remove_weight_norm()
 
     def __prepare_scriptable__(self):
         _remove_wn_if_present(self.conv_pre)
         _remove_wn_if_present(self.conv_post)
         for m in self.ups:
+            _remove_wn_if_present(m[1])
+
+        for m in self.exc_proj:
             _remove_wn_if_present(m)
-        for rb in self.resblocks:
-            for conv in chain(rb.convs1, rb.convs2):
+
+        for m in self.fusion_proj:
+            _remove_wn_if_present(m)
+
+        if hasattr(self, "cond_stages"):
+            for m in self.cond_stages:
+                _remove_wn_if_present(m)
+
+        for arb in self.adain_resblocks:
+            for conv in chain(arb.resblock.convs1, arb.resblock.convs2):
                 _remove_wn_if_present(conv)
         return self

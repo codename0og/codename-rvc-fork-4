@@ -479,11 +479,11 @@ def train_tab():
                 )
                 overlap_len = gr.Slider(
                     0.0,
-                    0.4,
-                    0.3,
-                    step=0.1,
-                    label="Overlap length (sec)",
-                    info="Length of the overlap between slices for 'Simple' method.",
+                    0.42,
+                    0.36,
+                    step=0.01,
+                    label="Overlap length",
+                    info="Length of the overlap between slices for 'Simple' method. Measured in seconds.",
                     interactive=True,
                     scale=0.57,
                     key='overlap_len'
@@ -1329,6 +1329,16 @@ def train_tab():
                 fn=fork_vocoder_handler,
                 inputs=[architecture, vocoder_arch, vocoder],
                 outputs=[sampling_rate, vocoder_arch],
+            )
+            sampling_rate.change(
+                fn=lambda sr: {
+                    "48000": 0.36,
+                    "40000": 0.38,
+                    "32000": 0.40,
+                    "24000": 0.42,
+                }.get(sr, 0.36),
+                inputs=[sampling_rate],
+                outputs=[overlap_len],
             )
             refresh.click(
                 fn=refresh_models_and_datasets,

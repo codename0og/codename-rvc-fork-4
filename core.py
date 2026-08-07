@@ -1390,9 +1390,6 @@ def parse_arguments():
         help=embedder_model_description,
         choices=[
             "contentvec",
-            "chinese-hubert-base",
-            "japanese-hubert-base",
-            "korean-hubert-base",
             "spin_v1",
             "spin_v2",
             "custom",
@@ -1828,9 +1825,6 @@ def parse_arguments():
         help=embedder_model_description,
         choices=[
             "contentvec",
-            "chinese-hubert-base",
-            "japanese-hubert-base",
-            "korean-hubert-base",
             "spin_v1",
             "spin_v2",
             "custom",
@@ -1995,9 +1989,6 @@ def parse_arguments():
         help=embedder_model_description,
         choices=[
             "contentvec",
-            "chinese-hubert-base",
-            "japanese-hubert-base",
-            "korean-hubert-base",
             "spin_v1",
             "spin_v2",
             "custom",

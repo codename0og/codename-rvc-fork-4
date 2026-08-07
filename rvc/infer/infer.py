@@ -32,7 +32,7 @@ now_dir = os.getcwd()
 sys.path.append(now_dir)
 
 from rvc.infer.pipeline import Pipeline as VC
-from rvc.lib.utils import load_audio_infer, load_embedding
+from rvc.lib.utils import load_audio_infer, load_embedder_model
 from rvc.lib.tools.split_audio import process_audio, merge_audio
 from rvc.lib.algorithm.synthesizers import Synthesizer
 from rvc.configs.config import Config
@@ -75,7 +75,7 @@ class VoiceConverter:
             embedder_model (str): Path to the pre-trained HuBERT model.
             embedder_model_custom (str): Path to the custom HuBERT model.
         """
-        self.hubert_model = load_embedding(embedder_model, embedder_model_custom)
+        self.hubert_model, _ = load_embedder_model(embedder_model, embedder_model_custom)
         self.hubert_model = self.hubert_model.to(self.config.device).float()
         self.hubert_model.eval()
 
@@ -572,11 +572,6 @@ class VoiceConverter:
                 ringformer_istft = self.active_cpt.get("ringformer_istft", [None, None])
                 synth_kwargs["gen_istft_n_fft"] = ringformer_istft[0]
                 synth_kwargs["gen_istft_hop_size"] = ringformer_istft[1]
-
-            if self.vocoder == "APEX-GAN":
-                apex_gan_istft = self.active_cpt.get("apex_gan_istft", [None, None])
-                synth_kwargs["gen_istft_n_fft"] = apex_gan_istft[0]
-                synth_kwargs["gen_istft_hop_size"] = apex_gan_istft[1]
 
             # Model init
             self.net_g = Synthesizer(*self.active_cpt["config"], **synth_kwargs)

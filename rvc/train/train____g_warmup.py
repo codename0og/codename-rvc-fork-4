@@ -1,53 +1,40 @@
 import os
-import io
 import signal
 import datetime
 import glob
-import itertools
-from itertools import islice
-import json
 import math
 import re
-import subprocess
 import sys
+
+from itertools import islice
+from collections import deque
+from distutils.util import strtobool
+from random import randint
+from time import time as ttime
+
+now_dir = os.getcwd()
+sys.path.append(os.path.join(now_dir))
 
 pid_data = {"process_pids": []}
 os.environ["USE_LIBUV"] = "0" if sys.platform == "win32" else "1"
 os.environ["FOR_DISABLE_CONSOLE_CTRL_HANDLER"] = "1"
-from typing import Tuple, Optional
-from collections import deque
-from distutils.util import strtobool
-from random import randint, shuffle
-from time import time as ttime, sleep
 
 import numpy as np
-
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
-import matplotlib.cm as cm
-
-import psutil
-from tqdm import tqdm
-
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn as nn
-import torchaudio
+
+from torch.backends import cuda, cudnn
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
 from torch.amp import autocast
 from torch.utils.data import DataLoader
 from torch.nn import functional as F
 from torch.nn.utils import clip_grad_norm_
-import torch.distributed as dist
-import torch.multiprocessing as mp
-
-now_dir = os.getcwd()
-sys.path.append(os.path.join(now_dir))
+from tqdm import tqdm
 
 from utils import (
-    HParams,
     plot_spectrogram_to_numpy,
     summarize,
     load_checkpoint,
@@ -57,7 +44,6 @@ from utils import (
     load_config_from_json,
     flush_writer,
     block_tensorboard_flush_on_exit,
-    si_sdr,
     wave_to_mel,
     small_model_naming,
     old_session_cleanup,
@@ -66,19 +52,18 @@ from utils import (
     verify_spk_dim,
     early_stopper
 )
+
 from losses import (
     kl_loss,
     kl_loss_fb,
     phase_loss,
     MultiScaleSTFTLoss,
 )
-from mel_processing import (
-    spec_to_mel_torch,
-    MultiScaleMelSpectrogramLoss
-)
+
+from mel_processing import spec_to_mel_torch, MultiScaleMelSpectrogramLoss
+
 from rvc.train.process.extract_model import extract_model
 from rvc.lib.algorithm import commons
-from rvc.train.utils import replace_keys_in_dict
 
 # Parse command line arguments start region ===========================
 
@@ -125,6 +110,12 @@ use_2_sample_kl = bool(strtobool(sys.argv[39]))
 use_best_step = bool(strtobool(sys.argv[40]))
 double_d_updates = bool(strtobool(sys.argv[41]))
 
+# Torch backend config -----
+cuda.matmul.allow_tf32 = use_tf32
+cudnn.allow_tf32 = use_tf32
+cudnn.benchmark = use_benchmark
+cudnn.deterministic = use_deterministic
+
 save_g_steps = 100  # 0 = disabled; set to N to save G checkpoint every N steps (e.g. 100)
 
 
@@ -141,16 +132,7 @@ config = load_config_from_json(config_save_path)
 config.data.training_files = os.path.join(experiment_dir, "filelist.txt")
 
 # AMP precision / dtype init
-if config.train.fp16_run: 
-    train_dtype = torch.float16
-else:
-    train_dtype = torch.float32
-
-# Torch backends config
-torch.backends.cuda.matmul.allow_tf32 = use_tf32
-torch.backends.cudnn.allow_tf32 = use_tf32
-torch.backends.cudnn.benchmark = use_benchmark
-torch.backends.cudnn.deterministic = use_deterministic
+train_dtype = torch.float16 if config.train.fp16_run else torch.float32
 
 # Globals ( Do not alter these )
 global_step = 0
@@ -158,46 +140,27 @@ warmup_completed = False
 from_scratch = False
 use_lr_scheduler_g = lr_scheduler_g != "none"
 
-# Globals ( tweakable~ )
-enable_persistent_workers = True
 
-c_stft = 0.0 # Unused for now.
+
+# Manual tweaks
+enable_persistent_workers = True
 
 pretrain_preview = True
 pretrain_preview_interval = 100 # Measured in steps.
 
-override_pretrain_lr = False
 force_from_scratch = False
-new_pretrain_lr = 5e-5 # If you changed it, it needs to be re-adjusted to the most recent lr ~ anytime you resume!
 strict_load = True # Whether to be strict in loading ckpts for resuming
 
 clip_grad_norm_override = False
 clip_grad_norm_override_value_g = 100
-clip_grad_norm_override_value_d = 100
+
+warmup_steps = 0 # linear-warmup in stems. 0 = disabled
 
 # EXPERIMENTAL
-use_sid_swap = False
+use_sid_swap = False # Allows to finetune using a different base-speaker
 custom_sid = 1
 
 free_bits = 0.0 # Total KL floor in nats (split across dims internally). 0.0 = no floor.
-
-
-# --- Decoder layer Freezing ---
-freeze_dec_upsamplers = False       # Transposed conv upsamplers (source of spectral aliasing)
-freeze_dec_noise_convs = False      # Harmonic source injection layers (per-upsample-level)
-freeze_dec_resblocks = False        # Residual blocks
-freeze_dec_conv_pre = False         # Pre-convolution layer
-freeze_dec_conv_post = False        # Post-convolution layer
-freeze_dec_cond = False             # Speaker conditioning layer
-freeze_dec_source_module = False    # NSF source module (SineGenerator + Linear + Tanh)
-
-
-# --- Decoder differential LR ---
-# 0.1 = 10%        0.01 = 1%        0.001 = 0.1% of base LR
-
-dec_upsamplers_lr_scale = None # 0.1       # Slow down upsamplers instead of freezing ## 0.001 originally
-dec_noise_convs_lr_scale = None     # Slow down noise convs instead of freezing
-dec_resblocks_lr_scale = None # 0.1
 
 ##################################################################
 
@@ -337,7 +300,7 @@ def _make_optimizer(model, choice, lr, num_epochs=None, num_batches=None, param_
 
     elif choice == "Sched-Free AdamW":
         from schedulefree import AdamWScheduleFree
-        return AdamWScheduleFree(params, lr=lr, betas=(0.8, 0.99), eps=1e-9, weight_decay=0.01, warmup_steps=warmup_duration if use_warmup else 0)
+        return AdamWScheduleFree(params, lr=lr, betas=(0.8, 0.99), eps=1e-9, weight_decay=0.01, warmup_steps=0)
 
     elif choice == "Sched-Free RAdam":
         from schedulefree import RAdamScheduleFree
@@ -346,51 +309,6 @@ def _make_optimizer(model, choice, lr, num_epochs=None, num_batches=None, param_
         raise ValueError(f"Unknown optimizer choice: {choice}")
 
 
-def build_decoder_param_groups(net_g, base_lr):
-    """Build optimizer param groups with differential LR for decoder components.
-    Returns None if no LR scales are configured (use default optimizer path)."""
-    model = net_g.module if hasattr(net_g, "module") else net_g
-    dec = getattr(model, "dec", None)
-    if dec is None:
-        return None
-
-    scale_map = {}
-    if dec_upsamplers_lr_scale is not None:
-        scale_map["ups."] = dec_upsamplers_lr_scale
-    if dec_noise_convs_lr_scale is not None:
-        scale_map["noise_convs."] = dec_noise_convs_lr_scale
-    if dec_resblocks_lr_scale is not None:
-        scale_map["resblocks."] = dec_resblocks_lr_scale
-
-    if not scale_map:
-        return None
-
-    slow_groups = {}  # scale -> [params]
-    fast_params = []
-
-    for name, param in dec.named_parameters():
-        if not param.requires_grad:
-            continue
-        matched = False
-        for prefix, scale in scale_map.items():
-            if name.startswith(prefix):
-                slow_groups.setdefault(scale, []).append(param)
-                matched = True
-                break
-        if not matched:
-            fast_params.append(param)
-
-    for name, param in model.named_parameters():
-        if not name.startswith("dec.") and param.requires_grad:
-            fast_params.append(param)
-
-    groups = []
-    if fast_params:
-        groups.append({"params": fast_params, "lr": base_lr})
-    for scale, params in slow_groups.items():
-        groups.append({"params": params, "lr": base_lr * scale})
-
-    return groups if groups else None
 
 
 def get_optimizers(
@@ -405,46 +323,9 @@ def get_optimizers(
     lr_g = custom_lr_g if use_custom_lr else config.train.learning_rate_g
     num_batches = len(train_loader)
 
-    g_param_groups = build_decoder_param_groups(net_g, lr_g)
-
     optim_g = _make_optimizer(net_g, optimizer_choice_g, lr_g, num_epochs=total_epoch_count, num_batches=num_batches, param_groups=g_param_groups)
 
     return optim_g
-
-
-def apply_decoder_freezes(net_g, rank):
-    """Apply layer freezing to the decoder / vocoder for fine-tuning."""
-    model = net_g.module if hasattr(net_g, "module") else net_g
-    dec = getattr(model, "dec", None)
-    if dec is None:
-        return
-
-    freeze_map = [
-        (freeze_dec_upsamplers,    "ups",          "Upsamplers"),
-        (freeze_dec_noise_convs,   "noise_convs",  "Noise Convs"),
-        (freeze_dec_resblocks,     "resblocks",     "ResBlocks"),
-        (freeze_dec_conv_pre,      "conv_pre",      "Conv Pre"),
-        (freeze_dec_conv_post,     "conv_post",     "Conv Post"),
-        (freeze_dec_cond,          "cond",          "Speaker Cond"),
-        (freeze_dec_source_module, "m_source",      "Source Module"),
-    ]
-
-    frozen_parts = []
-    frozen_params = 0
-
-    for should_freeze, attr_name, display_name in freeze_map:
-        if should_freeze and hasattr(dec, attr_name):
-            module = getattr(dec, attr_name)
-            for param in module.parameters():
-                param.requires_grad = False
-                frozen_params += param.numel()
-            frozen_parts.append(display_name)
-
-    if rank == 0:
-        if frozen_parts:
-            print(f"[INIT] Decoder frozen: {', '.join(frozen_parts)} ({frozen_params:,} params)")
-        else:
-            print("[INIT] Decoder: no layers frozen")
 
 
 def setup_models_for_training(net_g, device, device_id, n_gpus):
@@ -481,21 +362,11 @@ def load_model_and_optimizer(config, pretrainG, vocoder, use_checkpointing, samp
             # Move the models to an appropriate device ( And optionally wrap with DDP for multi-gpu )
             net_g = setup_models_for_training(net_g, device, device_id, n_gpus)
 
-            # Apply decoder / vocoder layer freezes ( for fine-tuning )
-            apply_decoder_freezes(net_g, rank)
-
             # Init the optimizers
             optim_g = get_optimizers(net_g, config, optimizer_choice_g, custom_lr_g, use_custom_lr, total_epoch_count, train_loader)
 
             # Load the model and optim states
             _, _, _, epoch_str, gradscaler_dict_g = load_checkpoint(g_checkpoint_path, net_g, optim_g, strict_load)
-
-            if override_pretrain_lr:
-                new_lr_for_pretrain = new_pretrain_lr
-                for param_group in optim_g.param_groups:
-                    param_group['lr'] = new_lr_for_pretrain
-                    param_group['initial_lr'] = new_lr_for_pretrain
-                print(f"[OVERRIDE] Pretrain LR Override: {new_lr_for_pretrain}")
 
             #epoch_str += 1
             #global_step = (epoch_str - 1) * len(train_loader)
@@ -543,9 +414,6 @@ def load_model_and_optimizer(config, pretrainG, vocoder, use_checkpointing, samp
         # Load the models and optionally wrap with DDP
         net_g = setup_models_for_training(net_g, device, device_id, n_gpus)
 
-        # Apply decoder / vocoder layer freezes ( for fine-tuning )
-        apply_decoder_freezes(net_g, rank)
-
         # Init the optimizers
         optim_g = get_optimizers(net_g, config, optimizer_choice_g, custom_lr_g, use_custom_lr, total_epoch_count, train_loader)
 
@@ -553,31 +421,20 @@ def load_model_and_optimizer(config, pretrainG, vocoder, use_checkpointing, samp
 
 
 def prepare_schedulers(
-    optim_g, use_warmup, warmup_duration,
+    optim_g
     use_lr_scheduler_g, lr_scheduler_g, exp_decay_gamma_g,
     total_epoch_count, epoch_str, global_step, train_loader
 ):
-    warmup_scheduler_g = None
     scheduler_g = None
 
     num_batches_per_epoch = len(train_loader)
 
-    if override_pretrain_lr:
-        scheduler_resume_epoch = -1
-        scheduler_resume_step = -1
-    else:
-        scheduler_resume_epoch = epoch_str - 1
-        scheduler_resume_step = global_step - 1
+    scheduler_resume_epoch = epoch_str - 1
+    scheduler_resume_step = global_step - 1
 
-    if use_warmup:
-        warmup_scheduler_g = torch.optim.lr_scheduler.LambdaLR(
-            optim_g, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / warmup_duration)
-        )
-
-    if not use_warmup:
-        for param_group in optim_g.param_groups:
-            if 'initial_lr' not in param_group:
-                param_group['initial_lr'] = param_group['lr']
+    for param_group in optim_g.param_groups:
+        if 'initial_lr' not in param_group:
+            param_group['initial_lr'] = param_group['lr']
 
     if use_lr_scheduler_g:
         if lr_scheduler_g == "exp decay epoch":
@@ -594,7 +451,7 @@ def prepare_schedulers(
                 optim_g, T_max=total_epoch_count, eta_min=3e-5, last_epoch=scheduler_resume_epoch
             )
 
-    return warmup_scheduler_g, scheduler_g
+    return scheduler_g
 
 
 def get_reference_sample(train_loader, device, config):
@@ -776,6 +633,10 @@ def run(
     spk_dim = verify_spk_dim(config, model_info_path, experiment_dir, latest_checkpoint_path, rank, pretrainG)
     config.model.spk_embed_dim = spk_dim
 
+    if rank == 0 and warmup_active():
+        warmup_tag = "Manual control" if warmup_steps > 0 else f"per epoch x{warmup_duration}"
+        print(f"    ██████  linear warmup: {effective_warmup_steps(train_loader)} steps  -  ({warmup_tag})")
+
     # Spectral loss init
     fn_spectral_loss2 = None
 
@@ -809,6 +670,9 @@ def run(
         rank
     )
 
+    if warmup_active() and global_step >= effective_warmup_steps(train_loader):
+        warmup_completed = True
+
     # Tensorboard handling
     if rank == 0:
         writer_eval = SummaryWriter(
@@ -830,10 +694,8 @@ def run(
             print("[INIT] No pretrains used: Average loss disabled!")
 
     # Prepare the schedulers
-    warmup_scheduler_g, scheduler_g = prepare_schedulers(
+    scheduler_g = prepare_schedulers(
         optim_g,
-        use_warmup,
-        warmup_duration,
         use_lr_scheduler_g, 
         lr_scheduler_g,
         exp_decay_gamma_g,
@@ -889,25 +751,46 @@ def run(
         if should_stop:
             break
 
-        if use_warmup and epoch <= warmup_duration:
-            if warmup_scheduler_g:
-                warmup_scheduler_g.step()
-
-            # Logging of finished warmup
-            if epoch == warmup_duration:
-                warmup_completed = True
-                print(f"    ██████  Warmup completed at epochs: {warmup_duration}")
-                print(f"    ██████  LR G: {optim_g.param_groups[0]['lr']}")
-
-                if lr_scheduler_g == "exp decay epoch":
-                    print(f"    ██████  Starting (G) per-epoch exponential lr decay with gamma of {exp_decay_gamma_g}")
-                elif lr_scheduler_g == "cosine annealing epoch":
-                    print("    ██████  Starting (G) per-epoch cosine annealing scheduler " )
-
-
-        if use_lr_scheduler_g and (not use_warmup or warmup_completed):
+        if use_lr_scheduler_g and (not warmup_active() or warmup_completed):
             if lr_scheduler_g in ["exp decay epoch", "cosine annealing epoch"]:
                 scheduler_g.step()
+
+
+def warmup_active():
+    """True if the linear warmup should run: CLI flag or manual step control."""
+    return use_warmup or warmup_steps > 0
+
+
+def effective_warmup_steps(train_loader):
+    """Step count for the linear warmup ramp: manual `warmup_steps` if set, else warmup_duration epochs in steps."""
+    return warmup_steps if warmup_steps > 0 else warmup_duration * len(train_loader)
+
+
+def apply_linear_warmup(optim_g, global_step, warmup_steps, rank):
+    """
+    Per-step linear LR warmup:
+    ramps every param group's LR from ~0 up to its base ( initial_lr ) over `warmup_steps` steps.
+    """
+    global warmup_completed
+
+    if warmup_completed:
+        return
+
+    if warmup_steps <= 0:
+        warmup_completed = True
+        return
+
+    factor = global_step / warmup_steps
+    if factor >= 1.0:
+        warmup_completed = True
+        if rank == 0:
+            print(f"    ██████  Warmup completed at step: {global_step}")
+            print(f"    ██████  LR G: {optim_g.param_groups[0]['lr']}")
+        return
+
+    for param_group in optim_g.param_groups:
+        param_group["lr"] = param_group["initial_lr"] * factor
+
 
 def training_loop(
     rank,
@@ -1006,9 +889,9 @@ def training_loop(
         num_batches_in_epoch = 0
 
     avg_rolling_cache = {
+        "grad_norm_g": deque(maxlen=rolling_loss_steps),
         "loss_spectral": deque(maxlen=rolling_loss_steps),
         "loss_kl": deque(maxlen=rolling_loss_steps),
-        "grad_norm_g": deque(maxlen=rolling_loss_steps),
     }
     if vocoder in ["RingFormer_v1", "RingFormer_v2"]:
         avg_rolling_cache["loss_sd"] = deque(maxlen=rolling_loss_steps)
@@ -1025,22 +908,23 @@ def training_loop(
             if not from_scratch:
                 num_batches_in_epoch += 1
 
+            # Linear warmup: per-step ramp ( manual `warmup_steps` or `warmup_duration` epochs )
+            if warmup_active():
+                apply_linear_warmup(optim_g, global_step, effective_warmup_steps(train_loader), rank)
+
             # Clip scheduling
             if not clip_grad_norm_override:
                 if grad_clip_scheduling and grad_clip_steps_duration > 0:
                     if global_step < grad_clip_steps_duration:
                         # Clip
                         grad_clip_value_g = grad_clip_value_g_cap if grad_clip_value_g_cap != 0 else float("inf")
-                        grad_clip_value_d = grad_clip_value_d_cap if grad_clip_value_d_cap != 0 else float("inf")
                     else:
                         # Release ( or 2nd clip phase )
                         grad_clip_value_g = grad_clip_value_g_release if grad_clip_value_g_release != 0 else float("inf")
-                        grad_clip_value_d = grad_clip_value_d_release if grad_clip_value_d_release != 0 else float("inf")
                 else:
-                    grad_clip_value_g = grad_clip_value_d = float("inf") # Default: No Clipping
+                    grad_clip_value_g = float("inf") # Default: No Clipping
             else:
                 grad_clip_value_g = clip_grad_norm_override_value_g
-                grad_clip_value_d = clip_grad_norm_override_value_d
 
 
             # Device handling
@@ -1080,7 +964,7 @@ def training_loop(
                 y_hat_stft = torch.stft(reshaped_y_hat, n_fft=config.model.gen_istft_n_fft, hop_length=config.model.gen_istft_hop_size, win_length=config.model.gen_istft_n_fft, window=hann_window, return_complex=True)
                 target_magnitude = torch.abs(y_stft)  # shape: [B, F, T]
 
-                loss_magnitude = torch.nn.functional.l1_loss(mag, target_magnitude)
+                loss_magnitude = F.l1_loss(mag, target_magnitude)
                 loss_phase = phase_loss(y_stft, y_hat_stft)
                 loss_sd = (loss_magnitude + loss_phase) * 0.7
 
@@ -1119,7 +1003,6 @@ def training_loop(
                 loss_kl = kl_loss_fb(z_p, logs_q, m_p, logs_p, z_mask, z_p2, free_bits) * config.train.c_kl 
                 #loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
 
-
                 # KL diagnostic: per-dim std (raw, without free_bits clamp)
                 with torch.no_grad():
                     if z_p2 is not None:
@@ -1131,9 +1014,10 @@ def training_loop(
                     kl_std_cache.append(raw_kl_per_dim.std().item())
                     last_kl_per_dim = raw_kl_per_dim.detach()
 
+
                 # RingFormer related
                 if vocoder in ["RingFormer_v1", "RingFormer_v2"]:
-                    loss_magnitude = torch.nn.functional.l1_loss(mag, target_magnitude)
+                    loss_magnitude = F.l1_loss(mag, target_magnitude)
                     loss_phase = phase_loss(y_stft, y_hat_stft)
                     loss_sd = (loss_magnitude + loss_phase) * 0.7
 
@@ -1150,13 +1034,13 @@ def training_loop(
                 gradscaler_g.scale(loss_gen_total).backward() # Scale and backward of the loss
                 gradscaler_g.unscale_(optim_g) # Unscale
                 scale_g = gradscaler_g.get_scale() # To retrieve current gradscaler's scaling
-                grad_norm_g = torch.nn.utils.clip_grad_norm_(net_g.parameters(), max_norm=grad_clip_value_g) # Grad clipping
+                grad_norm_g = clip_grad_norm_(net_g.parameters(), max_norm=grad_clip_value_g) # Grad clipping
                 gradscaler_g.step(optim_g) # Optim step
                 gradscaler_g.update() # Scaler update, to prepare the scaling for the next iteration
                 skip_lr_sched_g = (scale_g > gradscaler_g.get_scale())
             else:
                 loss_gen_total.backward() # Loss backward
-                grad_norm_g = torch.nn.utils.clip_grad_norm_(net_g.parameters(), max_norm=grad_clip_value_g) # Grad clipping
+                grad_norm_g = clip_grad_norm_(net_g.parameters(), max_norm=grad_clip_value_g) # Grad clipping
                 optim_g.step() # Optim step
                 skip_lr_sched_g = False
 
@@ -1172,7 +1056,7 @@ def training_loop(
 
             # Per step exp lr decay for generator
             if not skip_lr_sched_g: # We skip lr scheduler step if there were nans / infs due to gradscaler's scaling.
-                if use_lr_scheduler_g and (not use_warmup or warmup_completed) and lr_scheduler_g == "exp decay step":
+                if use_lr_scheduler_g and (not warmup_active() or warmup_completed) and lr_scheduler_g == "exp decay step":
                     scheduler_g.step()
 
 
@@ -1186,6 +1070,11 @@ def training_loop(
                     epoch_loss_tensor[3].add_(loss_sd.detach())
 
             # Loss accumulation for rolling-avg
+            # G Grads:
+            if torch.isfinite(grad_norm_g):
+                avg_rolling_cache["grad_norm_g"].append(grad_norm_g)
+            else:
+                writer.add_scalar("Grad_Norm_Diag/G_Skipped", 1, global_step)
 
             # Losses:
             avg_rolling_cache["loss_spectral"].append(loss_spectral.detach())
@@ -1227,7 +1116,6 @@ def training_loop(
                     diag_scalar = sum(kl_std_cache) / len(kl_std_cache)
                     summarize(writer=writer, global_step=global_step, scalars={"diag/kl_std": diag_scalar})
                     writer.add_histogram("diag/kl_per_dim_hist", last_kl_per_dim.cpu(), global_step)
-
                 flush_writer(writer, rank)
 
             if from_scratch and pretrain_preview and rank == 0 and global_step % pretrain_preview_interval == 0:

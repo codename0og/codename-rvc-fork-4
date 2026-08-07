@@ -55,7 +55,7 @@ def kl_divergence(m_p, logs_p, m_q, logs_q):
     return kl
 
 
-def slice_segments(
+def slice_segments_old(
     x: torch.Tensor, ids_str: torch.Tensor, segment_size: int = 4, dim: int = 2
 ):
     """
@@ -81,6 +81,25 @@ def slice_segments(
             ret[i] = x[i, :, idx_str:idx_end]
 
     return ret
+
+
+def slice_segments(
+    x: torch.Tensor, ids_str: torch.Tensor, segment_size: int = 4, dim: int = 2
+):
+    """
+    Slice segments from a tensor, handling tensors with different numbers of dimensions.
+    ~ Vectorized / optimized version.
+    """
+    b = x.size(0)
+    idx = ids_str[:, None] + torch.arange(segment_size, device=x.device)
+    rows = torch.arange(b, device=x.device)
+    if dim == 2:
+        return x[rows[:, None], idx]
+    return x[
+        rows[:, None, None],
+        torch.arange(x.size(1), device=x.device)[None, :, None],
+        idx[:, None, :],
+    ]
 
 
 def rand_slice_segments(x, x_lengths=None, segment_size=4):

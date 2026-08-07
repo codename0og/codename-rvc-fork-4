@@ -48,6 +48,45 @@ def replace_keys_in_dict(d, old_key_part, new_key_part):
     return updated_dict
 
 
+def remap_optimizer_state(optimizer, model, opt_state):
+    """Prune a saved optimizer state dict so it fits an optimizer whose parameter set changed
+        ( e.g. layers were frozen between runs ).
+
+    The moments of params that still exist are kept and removed params' state is dropped.
+    Returns None if nothing can be salvaged.
+    """
+    model_params = list(model.parameters())
+    old_index = {id(p): i for i, p in enumerate(model_params)}
+    new_params = [p for g in optimizer.param_groups for p in g["params"]]
+    new_index = {id(p): j for j, p in enumerate(new_params)}
+
+    state = {}
+    for old_i, group_state in opt_state.get("state", {}).items():
+        if isinstance(old_i, int) and old_i < len(model_params):
+            p = model_params[old_i]
+            if id(p) in new_index:
+                state[new_index[id(p)]] = group_state
+
+    saved_groups = opt_state.get("param_groups", [])
+    if not saved_groups:
+        return None
+
+    param_groups = []
+    for i, group in enumerate(optimizer.param_groups):
+        new_group = {}
+        for key, value in saved_groups[min(i, len(saved_groups) - 1)].items():
+            if key != "params":
+                new_group[key] = value
+        new_group["params"] = group["params"]
+        if "lr_scale" in group:
+            new_group["lr_scale"] = group["lr_scale"]
+        param_groups.append(new_group)
+
+    if not state and not param_groups:
+        return None
+    return {"state": state, "param_groups": param_groups}
+
+
 def load_checkpoint(checkpoint_path, model, optimizer=None, strict_load=True):
     assert os.path.isfile(checkpoint_path), f"Checkpoint not found: {checkpoint_path}"
     checkpoint_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -58,8 +97,18 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, strict_load=True):
     if optimizer:
         opt_state = checkpoint_dict.get("optimizer")
         if opt_state:
-            optimizer.load_state_dict(opt_state)
-            print("Loaded optimizer state.")
+            try:
+                optimizer.load_state_dict(opt_state)
+                print("Loaded optimizer state.")
+            except ValueError:
+                print("[WARNING] Optimizer parameter set changed ( e.g. layers were frozen ).")
+                print("[WARNING] Pruning saved optimizer state to the surviving params; LR re-anchored to the saved value.")
+                pruned = remap_optimizer_state(optimizer, model_state, opt_state)
+                if pruned is not None:
+                    optimizer.load_state_dict(pruned)
+                    print("Loaded optimizer state ( pruned to surviving params ).")
+                else:
+                    print("[WARNING] Could not remap optimizer state; starting optimizer fresh.")
         else:
             if strict_load:
                 raise ValueError(f"[ERROR] Missing optimizer state...")
