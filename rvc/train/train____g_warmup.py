@@ -55,7 +55,6 @@ from utils import (
 
 from losses import (
     kl_loss,
-    kl_loss_fb,
     phase_loss,
     MultiScaleSTFTLoss,
 )
@@ -116,7 +115,7 @@ cudnn.allow_tf32 = use_tf32
 cudnn.benchmark = use_benchmark
 cudnn.deterministic = use_deterministic
 
-save_g_steps = 100  # 0 = disabled; set to N to save G checkpoint every N steps (e.g. 100)
+save_g_steps = 0  # 0 = disabled; set to N to save G checkpoint every N steps (e.g. 100)
 
 
 # Parse command line arguments end region ===========================
@@ -159,8 +158,6 @@ warmup_steps = 0 # linear-warmup in stems. 0 = disabled
 # EXPERIMENTAL
 use_sid_swap = False # Allows to finetune using a different base-speaker
 custom_sid = 1
-
-free_bits = 0.0 # Total KL floor in nats (split across dims internally). 0.0 = no floor.
 
 ##################################################################
 
@@ -323,7 +320,7 @@ def get_optimizers(
     lr_g = custom_lr_g if use_custom_lr else config.train.learning_rate_g
     num_batches = len(train_loader)
 
-    optim_g = _make_optimizer(net_g, optimizer_choice_g, lr_g, num_epochs=total_epoch_count, num_batches=num_batches, param_groups=g_param_groups)
+    optim_g = _make_optimizer(net_g, optimizer_choice_g, lr_g, num_epochs=total_epoch_count, num_batches=num_batches)
 
     return optim_g
 
@@ -356,8 +353,7 @@ def load_model_and_optimizer(config, pretrainG, vocoder, use_checkpointing, samp
         # Confirm presence of checkpoints
         # If they exist, attempt to resume the training
         g_checkpoint_path = get_highest_checkpoint("G_")
-        d_checkpoint_path = get_highest_checkpoint("D_")
-        if g_checkpoint_path and d_checkpoint_path:
+        if g_checkpoint_path:
 
             # Move the models to an appropriate device ( And optionally wrap with DDP for multi-gpu )
             net_g = setup_models_for_training(net_g, device, device_id, n_gpus)
@@ -373,7 +369,7 @@ def load_model_and_optimizer(config, pretrainG, vocoder, use_checkpointing, samp
 
             global_step = int(os.path.basename(g_checkpoint_path).split("_")[-1].split(".")[0])
             epoch_str = (global_step // len(train_loader)) + 1
-            print(f"[RESUMING] (G) & (D) at global_step: {global_step} and epoch count: {epoch_str - 1}")
+            print(f"[RESUMING] (G) at global_step: {global_step} and epoch count: {epoch_str - 1}")
 
         else:
             raise FileNotFoundError("No checkpoints found.")
@@ -421,7 +417,7 @@ def load_model_and_optimizer(config, pretrainG, vocoder, use_checkpointing, samp
 
 
 def prepare_schedulers(
-    optim_g
+    optim_g,
     use_lr_scheduler_g, lr_scheduler_g, exp_decay_gamma_g,
     total_epoch_count, epoch_str, global_step, train_loader
 ):
@@ -780,16 +776,16 @@ def apply_linear_warmup(optim_g, global_step, warmup_steps, rank):
         warmup_completed = True
         return
 
-    factor = global_step / warmup_steps
+    factor = min(global_step / warmup_steps, 1.0)
+    for param_group in optim_g.param_groups:
+        param_group["lr"] = param_group["initial_lr"] * factor
+
     if factor >= 1.0:
         warmup_completed = True
         if rank == 0:
             print(f"    ██████  Warmup completed at step: {global_step}")
             print(f"    ██████  LR G: {optim_g.param_groups[0]['lr']}")
         return
-
-    for param_group in optim_g.param_groups:
-        param_group["lr"] = param_group["initial_lr"] * factor
 
 
 def training_loop(
@@ -1000,10 +996,9 @@ def training_loop(
                     kl_beta = 1.0
 
                 # KL ( Kullback–Leibler divergence ) loss
-                loss_kl = kl_loss_fb(z_p, logs_q, m_p, logs_p, z_mask, z_p2, free_bits) * config.train.c_kl 
-                #loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
+                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
 
-                # KL diagnostic: per-dim std (raw, without free_bits clamp)
+                # KL diagnostic: per-dim std (raw, without the non-negativity clamp)
                 with torch.no_grad():
                     if z_p2 is not None:
                         raw_kl = (logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)

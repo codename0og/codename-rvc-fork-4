@@ -50,3 +50,4 @@ DEV/
 *.pyc
 EXTRAS/transfer.py
 EXTRAS/uvmp_extractor.py
+EXTRAS/concat_fade.py

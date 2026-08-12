@@ -58,7 +58,6 @@ from losses import (
     generator_loss,
     feature_loss,
     kl_loss,
-    kl_loss_fb,
     phase_loss,
     MultiScaleSTFTLoss,
 )
@@ -186,7 +185,6 @@ resume_lr_target = "full"  # Pick what you want it applied to: "g", "d" or "full
 # ----  EXPERIMENTAL  ----
 use_sid_swap = False  # Allows to finetune using a different base-speaker
 custom_sid = 1
-free_bits = 0.0  # Total KL floor in nats ( split across dims internally ). 0.0 = no floor.
 
 ##################################################################
 
@@ -580,13 +578,13 @@ def apply_decoder_freezes(net_g, rank):
                 frozen_params += param.numel()
             frozen_parts.append(attr_name)
 
-    # Freeze the entire VAE frontend ( enc_p / enc_q / flow / emb_g ).
+    # Freeze the VAE frontend ( enc_p / enc_q / flow ), keep spk embedding trainable.
     if freeze_vae:
         for name, param in model.named_parameters():
-            if not name.startswith("dec.") and param.requires_grad:
+            if not name.startswith("dec.") and not name.startswith("emb_g.") and param.requires_grad:
                 param.requires_grad = False
                 frozen_params += param.numel()
-        frozen_parts.append("VAE (enc_p/enc_q/flow/emb_g)")
+        frozen_parts.append("VAE (enc_p/enc_q/flow, emb_g kept trainable)")
 
     if rank == 0:
         if frozen_parts:
@@ -1148,7 +1146,11 @@ def apply_linear_warmup(optim_g, optim_d, global_step, warmup_steps, rank):
         warmup_completed = True
         return
 
-    factor = global_step / warmup_steps
+    factor = min(global_step / warmup_steps, 1.0)
+    for optim in (optim_g, optim_d):
+        for param_group in optim.param_groups:
+            param_group["lr"] = param_group["initial_lr"] * factor
+
     if factor >= 1.0:
         warmup_completed = True
         if rank == 0:
@@ -1156,10 +1158,6 @@ def apply_linear_warmup(optim_g, optim_d, global_step, warmup_steps, rank):
             print(f"    ██████  LR G: {optim_g.param_groups[0]['lr']}")
             print(f"    ██████  LR D: {optim_d.param_groups[0]['lr']}")
         return
-
-    for optim in (optim_g, optim_d):
-        for param_group in optim.param_groups:
-            param_group["lr"] = param_group["initial_lr"] * factor
 
 
 def training_loop(
@@ -1458,10 +1456,9 @@ def training_loop(
                     kl_beta = 1.0
 
                 # KL ( Kullback–Leibler divergence ) loss
-                loss_kl = kl_loss_fb(z_p, logs_q, m_p, logs_p, z_mask, z_p2, free_bits) * config.train.c_kl 
-                #loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
+                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
 
-                # KL diagnostic: per-dim std (raw, without free_bits clamp)
+                # KL diagnostic: per-dim std (raw, without the non-negativity clamp)
                 with torch.no_grad():
                     if z_p2 is not None:
                         raw_kl = (logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)
