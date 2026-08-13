@@ -191,7 +191,7 @@ use_sid_swap = False  # Allows to finetune using a different base-speaker
 custom_sid = 1
 
 # Vocoder-only training: bypasses the VAE frontend entirely ( no cvec feats ), uses mel specs.
-train_voc_only = True
+train_voc_only = False
 
 ##################################################################
 
