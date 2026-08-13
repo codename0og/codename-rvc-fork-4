@@ -155,6 +155,13 @@ clip_grad_norm_override_value_g = 100
 
 warmup_steps = 0 # linear-warmup in stems. 0 = disabled
 
+# Vocoder-only training: bypasses the VAE frontend entirely ( no cvec feats ), uses mel specs.
+train_voc_only = False
+
+# True  = Gamma is applied as-is each step ( HiFi / BigVGAN-style )
+# False = Per-epoch budget, re-binned to per-step so the total decay per epoch equals "exp decay epoch" ( VITS-style ) ~ Default
+exp_decay_step_raw = False
+
 # EXPERIMENTAL
 use_sid_swap = False # Allows to finetune using a different base-speaker
 custom_sid = 1
@@ -224,14 +231,14 @@ def endless_loader(loader):
         for batch in loader:
             yield batch
 
-def prepare_dataloaders(config, n_gpus, rank, batch_size):
+def prepare_dataloaders(config, n_gpus, rank, batch_size, build_extra_d_loader=False):
     from data_utils import (
         DistributedBucketSampler,
         TextAudioCollateMultiNSFsid,
         TextAudioLoaderMultiNSFsid
     )
 
-    train_dataset = TextAudioLoaderMultiNSFsid(config.data)
+    train_dataset = TextAudioLoaderMultiNSFsid(config.data, voc_only=train_voc_only, n_mel_bins=config.model.inter_channels)
     train_sampler = DistributedBucketSampler(
         train_dataset,
         batch_size * n_gpus,
@@ -241,7 +248,7 @@ def prepare_dataloaders(config, n_gpus, rank, batch_size):
         shuffle=True
     )
 
-    collate_fn = TextAudioCollateMultiNSFsid()
+    collate_fn = TextAudioCollateMultiNSFsid(voc_only=train_voc_only)
     train_loader = DataLoader(
         train_dataset,
         num_workers=4,
@@ -267,6 +274,7 @@ def get_g_model(config, sample_rate, vocoder, use_checkpointing):
         vocoder = vocoder,
         checkpointing = use_checkpointing,
         use_2_sample_kl = use_2_sample_kl,
+        train_voc_only = train_voc_only,
     )
 
 
@@ -438,7 +446,10 @@ def prepare_schedulers(
                 optim_g, gamma=exp_decay_gamma_g, last_epoch=scheduler_resume_epoch
             )
         elif lr_scheduler_g == "exp decay step":
-            exp_decay_gamma_g_step = exp_decay_gamma_g ** (1.0 / num_batches_per_epoch)
+            if exp_decay_step_raw:
+                exp_decay_gamma_g_step = exp_decay_gamma_g
+            else:
+                exp_decay_gamma_g_step = exp_decay_gamma_g ** (1.0 / num_batches_per_epoch)
             scheduler_g = torch.optim.lr_scheduler.ExponentialLR(
                 optim_g, gamma=exp_decay_gamma_g_step, last_epoch=scheduler_resume_step
             )
@@ -457,6 +468,31 @@ def get_reference_sample(train_loader, device, config):
         os.path.isfile(os.path.join(reference_path, "ref_f0c.npy")),
         os.path.isfile(os.path.join(reference_path, "ref_f0f.npy")),
     ])
+
+    if train_voc_only:
+        print("[REFERENCE] Vocoder-only mode: fetching mel + f0 reference from train_loader.")
+        info = next(iter(train_loader))
+        _, _, pitch, pitchf, spec, _, _, _, sid = info
+
+        pitch = pitch[0:1].to(device)
+        pitchf = pitchf[0:1].to(device)
+        spec = spec[0:1].to(device)
+        sid = sid[0:1].to(device)
+
+        batch_indices = []
+        for batch in train_loader.batch_sampler:
+            batch_indices = batch
+            break
+
+        if isinstance(train_loader.dataset, torch.utils.data.Subset):
+            file_paths = train_loader.dataset.dataset.get_file_paths(batch_indices)
+        else:
+            file_paths = train_loader.dataset.get_file_paths(batch_indices)
+
+        file_name = os.path.basename(file_paths[0])
+        print(f"[REFERENCE] Origin of the ref: {file_name}")
+
+        return (None, None, pitch, pitchf, sid, config.train.seed, spec)
 
     if use_custom_ref:
         print("[REFERENCE] Using custom reference input from 'logs\\reference\\'")
@@ -936,7 +972,10 @@ def training_loop(
 
             # Generator main forward pass:
             with autocast(device_type="cuda", enabled=use_amp, dtype=train_dtype):
-                model_output = net_g(phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid)
+                if train_voc_only:
+                    model_output = net_g(spec, spec_lengths, sid, None, None, pitchf, pitch)
+                else:
+                    model_output = net_g(spec, spec_lengths, sid, phone, phone_lengths, pitchf, pitch)
 
                 # Vocoder-dependent unpacking
                 if vocoder in ["RingFormer_v1", "RingFormer_v2"]:
@@ -996,7 +1035,11 @@ def training_loop(
                     kl_beta = 1.0
 
                 # KL ( Kullback–Leibler divergence ) loss
-                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
+                if train_voc_only:
+                    # Vocoder-only: no VAE frontend, no KL.
+                    loss_kl = torch.zeros((), device=y.device)
+                else:
+                    loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
 
                 # KL diagnostic: per-dim std (raw, without the non-negativity clamp)
                 with torch.no_grad():
@@ -1161,14 +1204,18 @@ def training_loop(
     # Logging and checkpointing
     if rank == 0:
         # Used for tensorboard chart - all/mel
-        mel = spec_to_mel_torch(
-            spec,
-            config.data.filter_length,
-            config.data.n_mel_channels,
-            config.data.sample_rate,
-            config.data.mel_fmin,
-            config.data.mel_fmax,
-        )
+        if train_voc_only:
+            # The dataloader's spec slot already holds the 192-bin mel spectrogram.
+            mel = spec
+        else:
+            mel = spec_to_mel_torch(
+                spec,
+                config.data.filter_length,
+                config.data.n_mel_channels,
+                config.data.sample_rate,
+                config.data.mel_fmin,
+                config.data.mel_fmax,
+            )
 
         # For fp16 we need to .half() the mel spec
         if train_dtype == torch.float16:
@@ -1176,7 +1223,7 @@ def training_loop(
 
         # Used for tensorboard mel charts
         y_mel = commons.slice_segments(mel, ids_slice, config.train.segment_size // config.data.hop_length, dim=3) # slice/mel_org
-        y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype) # slice/mel_gen
+        y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None) # slice/mel_gen
 
         # Learning rate retrieval for avg-epoch variation:
         lr_g = optim_g.param_groups[0]["lr"]

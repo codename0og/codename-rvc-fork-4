@@ -51,3 +51,5 @@ DEV/
 EXTRAS/transfer.py
 EXTRAS/uvmp_extractor.py
 EXTRAS/concat_fade.py
+EXTRAS/test_vocoder.bat
+EXTRAS/voc_test.py

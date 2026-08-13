@@ -43,6 +43,7 @@ class Synthesizer(torch.nn.Module):
         checkpointing: bool = False,
         # Other
         use_2_sample_kl: bool = False,
+        train_voc_only: bool = False,
         # RingFormer
         gen_istft_n_fft: int = 32,
         gen_istft_hop_size: int = 4,
@@ -54,6 +55,7 @@ class Synthesizer(torch.nn.Module):
         self.vocoder = vocoder
         self.sr = sr
         self.use_2_sample_kl = use_2_sample_kl
+        self.train_voc_only = train_voc_only
 
 
         # ------   [ Decoder / Vocoder ] Reconstructs audio from latents (z)   ------------------------------------------------------
@@ -155,28 +157,51 @@ class Synthesizer(torch.nn.Module):
 
     def forward(
         self,
-        phone: torch.Tensor,
-        phone_lengths: torch.Tensor,
-        pitch: Optional[torch.Tensor] = None,
+        spec: torch.Tensor,
+        spec_lengths: torch.Tensor,
+        ds: torch.Tensor,
+        phone: Optional[torch.Tensor] = None,
+        phone_lengths: Optional[torch.Tensor] = None,
         pitchf: Optional[torch.Tensor] = None,
-        spec: Optional[torch.Tensor] = None,
-        spec_lengths: Optional[torch.Tensor] = None,
-        ds: Optional[torch.Tensor] = None,
+        pitch: Optional[torch.Tensor] = None,
     ):
         """
         Forward pass of the model.
 
         Args:
-            phone (torch.Tensor): Contentvec features.
-            phone_lengths (torch.Tensor): Lengths of the contentvec features.
-            pitch (torch.Tensor, optional): Pitch sequence.
+            spec (torch.Tensor): Target spectrogram ( linear-mag spec, or 192-bin mel when train_voc_only ).
+            spec_lengths (torch.Tensor): Lengths of the target spectrograms.
+            ds (torch.Tensor): Speaker embedding.
+            phone (torch.Tensor, optional): Contentvec features. Unused when train_voc_only is enabled.
+            phone_lengths (torch.Tensor, optional): Lengths of the contentvec features.
             pitchf (torch.Tensor, optional): Fine-grained pitch sequence.
-            spec (torch.Tensor, optional): Target spectrogram.
-            spec_lengths (torch.Tensor, optional): Lengths of the target spectrograms ( linear specs ).
-            ds (torch.Tensor, optional): Speaker embedding.
+            pitch (torch.Tensor, optional): Quantized pitch sequence.
         """
         g = self.emb_g(ds).unsqueeze(-1)
 
+        # Vocoder-only path
+        if self.train_voc_only:
+            spec_slice, ids_slice = rand_slice_segments(spec, spec_lengths, self.segment_size)
+
+            if self.use_f0:
+                pitchf_slice = slice_segments(pitchf, ids_slice, self.segment_size, 2)
+
+            if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
+                o, mag, phase = self.dec(spec_slice, pitchf_slice, g=g)
+                return o, ids_slice, None, None, (None, None, None, None, None, None, None), (mag, phase)
+            elif self.vocoder == "APEX-GAN":
+                o = self.dec(spec_slice, pitchf_slice, g=g)
+            elif self.vocoder == "RefineGAN":
+                o = self.dec(spec_slice, pitchf_slice, g=g)
+            else: # For HiFi-Gan
+                if self.use_f0:
+                    o = self.dec(spec_slice, pitchf_slice, g=g)
+                else:
+                    o = self.dec(spec_slice, g=g)
+
+            return o, ids_slice, None, None, (None, None, None, None, None, None, None)
+
+        # Full RVC / VAE-GAN path
         m_p, logs_p, x_mask = self.enc_p(phone=phone, pitch=pitch, lengths=phone_lengths)
 
         if spec is not None:
@@ -227,18 +252,20 @@ class Synthesizer(torch.nn.Module):
         nsff0: Optional[torch.Tensor] = None,
         sid: torch.Tensor = None,
         seed: int = 0,
+        spec: Optional[torch.Tensor] = None,
     ):
         """
         Inference of the model.
 
         Args:
-            phone (torch.Tensor): Contentvec features.
+            phone (torch.Tensor): Contentvec features. Unused when train_voc_only is enabled.
             phone_lengths (torch.Tensor): Lengths of the contentvec features.
             pitch (torch.Tensor, optional): Pitch sequence.
             nsff0 (torch.Tensor, optional): Fine-grained pitch sequence.
             sid (torch.Tensor): Speaker embedding.
             seed (int, optional): Seed for randomization of noise.
-            
+            spec (torch.Tensor, optional): Precomputed 192-bin mel spectrogram ( required when train_voc_only ).
+
         """
 
         # Seed handler
@@ -248,6 +275,19 @@ class Synthesizer(torch.nn.Module):
 
         # Embedding
         g = self.emb_g(sid).unsqueeze(-1)
+
+        if self.train_voc_only:
+            # Vocoder-only path: spec already holds the 192-bin mel, feed it straight to the decoder.
+            if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
+                o, _, _ = self.dec(spec, nsff0, g)
+            elif self.vocoder == "APEX-GAN":
+                o = (self.dec(spec, nsff0, g) if self.use_f0 else self.dec(spec, g=g))
+            elif self.vocoder == "RefineGAN":
+                o = (self.dec(spec, nsff0, g) if self.use_f0 else self.dec(spec, g=g))
+            else: # HiFi-GAN
+                o = (self.dec(spec, nsff0, g) if self.use_f0 else self.dec(spec, g=g))
+
+            return o, None, (None, None, None, None)
 
         # TextEncoder
         m_p, logs_p, x_mask = self.enc_p(phone=phone, pitch=pitch, lengths=phone_lengths)

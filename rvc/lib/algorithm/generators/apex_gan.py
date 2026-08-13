@@ -102,7 +102,7 @@ class AdaIN(nn.Module):
     Adds channel-wise learned Gaussian noise to features, then applies activation.
     Acts as both a regularizer and the stochastic texture source.
     """
-    def __init__(self, channels: int, noise_init: float = 0.1):
+    def __init__(self, channels: int, noise_init: float = 0.05):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(channels) * noise_init)
         self.activation = nn.SiLU()
@@ -114,7 +114,7 @@ class AdaIN(nn.Module):
 
 class AdaINResBlock(nn.Module):
     """AdaIN -> ResBlock -> AdaIN"""
-    def __init__(self, channels, kernel_size, dilations, noise_init=0.1):
+    def __init__(self, channels, kernel_size, dilations, noise_init=0.05):
         super().__init__()
         self.pre = AdaIN(channels, noise_init)
         self.resblock = ResBlock(channels, kernel_size, dilations)
