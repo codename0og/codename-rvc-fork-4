@@ -155,7 +155,14 @@ clip_grad_norm_override = False
 clip_grad_norm_override_value_g = 100
 clip_grad_norm_override_value_d = 100
 
-warmup_steps = 0  # linear-warmup in stems. 0 = disabled
+# linear-warmup in steps. 0 = disabled
+warmup_steps = 0
+
+# Loss swap: L1 mel -> multi-scale mel transition over N steps (kicks in at resume)
+swap_l1_to_ms = False  # Set True to swap from L1 mel loss to multi-scale mel loss
+swap_duration_steps = 100  # Steps over which the transition runs
+swap_start_step = 0  # Filled at resume: global_step when the swap was enabled
+swap_completed = False
 
 # Freezes the entire VAE frontend ( enc_p / enc_q / flow )
 freeze_vae = False # If true, lets only vocoder ( dec ), spk embedding and discriminator learn
@@ -987,7 +994,7 @@ def run(
         config (object): Configuration object containing training parameters.
         device (torch.device): The device to use for training (CPU or GPU).
     """
-    global global_step, warmup_completed, optimizer_choice_g, optimizer_choice_d, from_scratch
+    global global_step, warmup_completed, optimizer_choice_g, optimizer_choice_d, from_scratch, swap_start_step, swap_completed
 
     stopper = EarlyStopSignalHandler()
 
@@ -1027,9 +1034,12 @@ def run(
 
     # Spectral loss init
     fn_spectral_loss2 = None
+    fn_spectral_loss_ms = None
 
     if spectral_loss == "L1 Mel Loss":
         fn_spectral_loss = torch.nn.L1Loss()
+        if swap_l1_to_ms:
+            fn_spectral_loss_ms = MultiScaleMelSpectrogramLoss(sample_rate=sample_rate)
     elif spectral_loss == "Multi-Scale Mel Loss":
         fn_spectral_loss = MultiScaleMelSpectrogramLoss(sample_rate=sample_rate)
     elif spectral_loss == "Hybrid L1":
@@ -1063,6 +1073,12 @@ def run(
 
     if warmup_active() and global_step >= effective_warmup_steps(train_loader):
         warmup_completed = True
+
+    # Loss swap: kick in from the moment this run resumes
+    if swap_l1_to_ms:
+        swap_start_step = global_step
+        swap_completed = False
+        print(f"    ██████  LOSS SWAP: L1 mel -> Multi-Scale mel over {swap_duration_steps} steps (starting step {swap_start_step})")
 
     # Tensorboard handling
     if rank == 0:
@@ -1145,6 +1161,7 @@ def run(
             gradscaler_g,
             gradscaler_d,
             fn_spectral_loss2,
+            fn_spectral_loss_ms,
             hann_window,
             stopper=stopper,
             extra_d_loader=extra_d_loader,
@@ -1221,6 +1238,7 @@ def training_loop(
     gradscaler_g,
     gradscaler_d,
     fn_spectral_loss2=None,
+    fn_spectral_loss_ms=None,
     hann_window=None,
     stopper=None,
     extra_d_loader=None
@@ -1249,7 +1267,7 @@ def training_loop(
         gradscaler_d: gradscaler for fp16 - Used for Discriminator
         hann_window: hann window used for RingFormer
     """
-    global global_step, warmup_completed, use_lr_scheduler_g, lr_scheduler_g, use_lr_scheduler_d, lr_scheduler_d, use_warmup, use_best_step
+    global global_step, warmup_completed, use_lr_scheduler_g, lr_scheduler_g, use_lr_scheduler_d, lr_scheduler_d, use_warmup, use_best_step, swap_completed
 
     net_g, net_d = nets
     optim_g, optim_d = optims
@@ -1473,15 +1491,26 @@ def training_loop(
 
                 # Spectral loss
                 if spectral_loss == "L1 Mel Loss":
-                    y_mel = wave_to_mel(config, y, half=train_dtype)
-                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype)
-                    loss_spectral = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel
+                    y_mel = wave_to_mel(config, y, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
+                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
+                    if swap_l1_to_ms and fn_spectral_loss_ms is not None:
+                        # Loss swap: L1 mel fades out, Multi-Scale mel fades in over swap_duration_steps
+                        swap_progress = min(1.0, max(0.0, (global_step - swap_start_step) / max(1, swap_duration_steps)))
+                        swap_alpha = 0.5 * (1.0 - math.cos(math.pi * swap_progress))  # smooth 0->1 ramp
+                        loss_l1_mel = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel
+                        loss_ms_mel = fn_spectral_loss_ms(y, y_hat) * config.train.c_mel / 3.0
+                        loss_spectral = (1.0 - swap_alpha) * loss_l1_mel + swap_alpha * loss_ms_mel
+                        if swap_progress >= 1.0 and not swap_completed:
+                            swap_completed = True
+                            print(f"    ██████  LOSS SWAP complete at step {global_step} - now using Multi-Scale mel loss")
+                    else:
+                        loss_spectral = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel
                 elif spectral_loss == "Multi-Scale Mel Loss":
                     loss_spectral = fn_spectral_loss(y, y_hat) * config.train.c_mel / 3.0 # * 15
                 elif spectral_loss == "Hybrid L1":
                     # L1 Mel
-                    y_mel = wave_to_mel(config, y, half=train_dtype)
-                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype)
+                    y_mel = wave_to_mel(config, y, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
+                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
                     loss_l1_mel = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel # * 45
                     # MS-STFT
                     loss_ms_stft = fn_spectral_loss2(y_hat.float(), y.float()) * 1.0

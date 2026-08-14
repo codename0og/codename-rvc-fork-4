@@ -280,11 +280,11 @@ def si_sdr(preds, target, eps=1e-8):
     return si_sdr_value.mean()
 
 
-def wave_to_mel(config, waveform, half):
+def wave_to_mel(config, waveform, half, num_mels=None):
     mel_spec = mel_spectrogram_torch(
         waveform.float().squeeze(1),
         config.data.filter_length,
-        config.data.n_mel_channels,
+        num_mels if num_mels is not None else config.data.n_mel_channels,
         config.data.sample_rate,
         config.data.hop_length,
         config.data.win_length,
