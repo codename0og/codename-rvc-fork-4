@@ -20,13 +20,13 @@ class MPD_MSD_Combined_Extra(torch.nn.Module):
             Defaults to False.
     """
 
-    def __init__(self, use_spectral_norm: bool = False, use_checkpointing: bool = False):
+    def __init__(self, use_spectral_norm: bool = False, use_checkpointing: bool = False, hinge_disc_mode: bool = False):
         super().__init__()
         periods = [2, 3, 5, 7, 11, 17, 23, 37]
         self.use_checkpointing = use_checkpointing
         self.discriminators = torch.nn.ModuleList(
-            [DiscriminatorS(use_spectral_norm=use_spectral_norm)]
-            + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
+            [DiscriminatorS(use_spectral_norm=use_spectral_norm, hinge_disc_mode=hinge_disc_mode)]
+            + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm, hinge_disc_mode=hinge_disc_mode) for p in periods]
         )
 
     def forward(self, y, y_hat):
@@ -55,10 +55,11 @@ class DiscriminatorS(torch.nn.Module):
     convolutional layers that are applied to the input signal.
     """
 
-    def __init__(self, use_spectral_norm: bool = False):
+    def __init__(self, use_spectral_norm: bool = False, hinge_disc_mode: bool = False):
         super().__init__()
 
         norm_f = spectral_norm if use_spectral_norm else weight_norm
+        self.hinge_disc_mode = hinge_disc_mode
         self.convs = torch.nn.ModuleList(
             [
                 norm_f(torch.nn.Conv1d(1, 128, 15, 1, padding=7)),
@@ -79,7 +80,8 @@ class DiscriminatorS(torch.nn.Module):
             x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
         return x, fmap
 
@@ -106,9 +108,11 @@ class DiscriminatorP(torch.nn.Module):
         kernel_size: int = 5,
         stride: int = 3,
         use_spectral_norm: bool = False,
+        hinge_disc_mode: bool = False,
     ):
         super().__init__()
         self.period = period
+        self.hinge_disc_mode = hinge_disc_mode
         norm_f = spectral_norm if use_spectral_norm else weight_norm
 
         in_channels = [1, 32, 128, 512, 1024]
@@ -145,6 +149,7 @@ class DiscriminatorP(torch.nn.Module):
             x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
         return x, fmap

@@ -553,28 +553,35 @@ class VoiceConverter:
         Sets up the network configuration based on the loaded checkpoint.
         """
         if self.active_cpt is not None:
-            self.tgt_sr = self.active_cpt["config"][-1]
-            self.active_cpt["config"][-3] = self.active_cpt["weight"]["emb_g.weight"].shape[0]
-            self.use_f0 = self.active_cpt.get("f0", 1)
+            cfg = self.active_cpt["config"]
 
+            self.tgt_sr = cfg[-1]
+            self.use_f0 = self.active_cpt.get("f0", 1)
             self.version = self.active_cpt.get("version", "v1")
-            self.text_enc_hidden_dim = 768 if self.version == "v2" else 256
             self.vocoder = self.active_cpt.get("vocoder", "HiFi-GAN")
 
-            synth_kwargs = {
-                "use_f0": self.use_f0,
-                "text_enc_hidden_dim": self.text_enc_hidden_dim,
-                "vocoder": self.vocoder,
-            }
+            # New format
+            if len(cfg) == 13:
+                cfg[-2] = self.active_cpt["weight"]["emb_g.weight"].shape[0]
+                synth_kwargs = {
+                    "use_f0": self.use_f0,
+                    "vocoder": self.vocoder,
+                }
+                synth_kwargs.update(self.active_cpt.get("vocoder_params", {}))
+                self.net_g = Synthesizer(*cfg, **synth_kwargs)
+            else: # Legacy format
+                cfg[-3] = self.active_cpt["weight"]["emb_g.weight"].shape[0]
+                synth_kwargs = self._legacy_synth_kwargs(cfg, self.version)
+                synth_kwargs["use_f0"] = self.use_f0
+                synth_kwargs["vocoder"] = self.vocoder
 
-            # RingFormer and APEX-GAN require istft params
-            if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
-                ringformer_istft = self.active_cpt.get("ringformer_istft", [None, None])
-                synth_kwargs["gen_istft_n_fft"] = ringformer_istft[0]
-                synth_kwargs["gen_istft_hop_size"] = ringformer_istft[1]
+                # Legacy RingFormer models store istft params at the top level
+                if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
+                    ringformer_istft = self.active_cpt.get("ringformer_istft", [None, None])
+                    synth_kwargs["gen_istft_n_fft"] = ringformer_istft[0]
+                    synth_kwargs["gen_istft_hop_size"] = ringformer_istft[1]
 
-            # Model init
-            self.net_g = Synthesizer(*self.active_cpt["config"], **synth_kwargs)
+                self.net_g = Synthesizer(**synth_kwargs)
 
             del self.net_g.enc_q # Posterior encoder is training-only
 
@@ -582,10 +589,38 @@ class VoiceConverter:
             self.net_g = self.net_g.to(self.config.device).float()
             self.net_g.eval()
 
+    @staticmethod
+    def _legacy_synth_kwargs(cfg, version):
+        """
+        Reconstructs Synthesizer keyword arguments from the legacy 18-item
+        config list used before the vocoder-split refactor.
+        """
+        return {
+            "spec_channels": cfg[0],
+            "segment_size": cfg[1],
+            "inter_channels": cfg[2],
+            "hidden_channels": cfg[3],
+            "text_enc_filter_channels": cfg[4],
+            "text_enc_hidden_dim": 768 if version == "v2" else 256,
+            "text_enc_n_heads": cfg[5],
+            "text_enc_n_layers": cfg[6],
+            "text_enc_kernel_size": cfg[7],
+            "text_enc_p_dropout": cfg[8],
+            "resblock_kernel_sizes": cfg[10],
+            "resblock_dilation_sizes": cfg[11],
+            "upsample_rates": cfg[12],
+            "upsample_initial_channel": cfg[13],
+            "upsample_kernel_sizes": cfg[14],
+            "spk_embed_dim": cfg[15],
+            "gin_channels": cfg[16],
+            "sr": cfg[17],
+        }
+
     def setup_vc_instance(self):
         """
         Sets up the voice conversion pipeline instance based on the target sampling rate and configuration.
         """
         if self.active_cpt is not None:
             self.vc = VC(self.tgt_sr, self.config)
-            self.n_spk = self.active_cpt["config"][-3]
+            cfg = self.active_cpt["config"]
+            self.n_spk = cfg[-2] if len(cfg) == 13 else cfg[-3]

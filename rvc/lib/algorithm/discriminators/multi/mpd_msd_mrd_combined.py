@@ -25,10 +25,11 @@ class MPD_MSD_MRD_Combined(torch.nn.Module):
     Multi-Period, Multi-Scale and Multi-Resolution Discriminators.
     """
 
-    def __init__(self, use_spectral_norm: bool = False, use_checkpointing: bool = False, **multi_resolution_cfg):
+    def __init__(self, use_spectral_norm: bool = False, use_checkpointing: bool = False, hinge_disc_mode: bool = False, **multi_resolution_cfg):
         super().__init__()
         self.mrd_cfg = multi_resolution_cfg
         self.use_checkpointing = use_checkpointing
+        self.hinge_disc_mode = hinge_disc_mode
 
         periods = [2, 3, 5, 7, 11]
         #periods = [2, 3, 5, 7, 11, 17, 23, 37] # MPD carry style
@@ -40,9 +41,9 @@ class MPD_MSD_MRD_Combined(torch.nn.Module):
 
 
         self.discriminators = torch.nn.ModuleList(
-            [DiscriminatorS(use_spectral_norm=use_spectral_norm)]
-            + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
-            + [DiscriminatorR(self.mrd_cfg, resolution) for resolution in self.resolutions]
+            [DiscriminatorS(use_spectral_norm=use_spectral_norm, hinge_disc_mode=hinge_disc_mode)]
+            + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm, hinge_disc_mode=hinge_disc_mode) for p in periods]
+            + [DiscriminatorR(self.mrd_cfg, resolution, hinge_disc_mode=hinge_disc_mode) for resolution in self.resolutions]
         )
 
     def forward(self, y, y_hat):
@@ -71,10 +72,11 @@ class DiscriminatorS(torch.nn.Module):
     convolutional layers that are applied to the input signal.
     """
 
-    def __init__(self, use_spectral_norm: bool = False):
+    def __init__(self, use_spectral_norm: bool = False, hinge_disc_mode: bool = False):
         super().__init__()
 
         norm_f = spectral_norm if use_spectral_norm else weight_norm
+        self.hinge_disc_mode = hinge_disc_mode
         self.convs = torch.nn.ModuleList(
             [
                 norm_f(torch.nn.Conv1d(1, 16, 15, 1, padding=7)),
@@ -94,7 +96,8 @@ class DiscriminatorS(torch.nn.Module):
             x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
         return x, fmap
 
@@ -121,9 +124,11 @@ class DiscriminatorP(torch.nn.Module):
         kernel_size: int = 5,
         stride: int = 3,
         use_spectral_norm: bool = False,
+        hinge_disc_mode: bool = False,
     ):
         super().__init__()
         self.period = period
+        self.hinge_disc_mode = hinge_disc_mode
         norm_f = spectral_norm if use_spectral_norm else weight_norm
 
         in_channels = [1, 32, 128, 512, 1024]
@@ -160,15 +165,17 @@ class DiscriminatorP(torch.nn.Module):
             x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
         return x, fmap
 
 
 class DiscriminatorR(nn.Module):
-    def __init__(self, cfg: AttrDict, resolution: List[List[int]]):
+    def __init__(self, cfg: AttrDict, resolution: List[List[int]], hinge_disc_mode: bool = False):
         super().__init__()
         self.cfg = cfg
+        self.hinge_disc_mode = hinge_disc_mode
 
         self.resolution = resolution
         assert len(self.resolution) == 3, f"MRD layer requires list with len=3, got {self.resolution}"
@@ -248,7 +255,8 @@ class DiscriminatorR(nn.Module):
             x = F.leaky_relu(x, self.lrelu_slope, inplace=LRELU_INPLACE)
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
 
         return x, fmap

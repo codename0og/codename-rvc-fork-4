@@ -14,5 +14,5 @@ from .pcph_dirichlet_fused import FusedDirichlet
 from .tvlpc_fused import TVLPC, levinson_durbin, levinson_durbin_fused, lpc_forward
 
 # Misc / Utilities
-from .PchipF0UpsamplerTorch import PchipF0UpsamplerTorch
+from .PchipF0UpsamplerTorch import PchipF0UpsamplerTorch, get_pchip_upsampler
 from .stft import TorchSTFT

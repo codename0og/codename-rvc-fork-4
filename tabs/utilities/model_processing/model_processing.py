@@ -1,67 +1,7 @@
-import os
-import torch
-import hashlib
-import datetime
-from collections import OrderedDict
 import gradio as gr
-import traceback
 
+from rvc.train.process.extract_small_model import extract_small_model
 
-def extract_small_model(
-    path: str,
-    name: str,
-    output_dir: str,
-    sr: int,
-    pitch_guidance: bool,
-    version: str,
-):
-    if not path:
-        return "Error: Please upload a Generator checkpoint ( Big G network .pth file)."
-
-    try:
-        if not output_dir:
-            output_dir = "logs/EXTRACTED_SMALL_MODELS" 
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
-
-        pth_file = f"{name}.pth"
-        final_pth_path = os.path.join(output_dir, pth_file)
-
-        ckpt = torch.load(path, map_location="cpu")
-
-        if "model" in ckpt:
-            ckpt = ckpt["model"]
-
-        opt = OrderedDict(
-            weight={
-                key: value.half() for key, value in ckpt.items() if "enc_q" not in key
-            }
-        )
-
-        config_map = {
-            "40000": [1025, 32, 192, 192, 768, 2, 6, 3, 0, "1", [3, 7, 11], [[1, 3, 5]] * 3, [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000],
-            "48000": [1025, 32, 192, 192, 768, 2, 6, 3, 0, "1", [3, 7, 11], [[1, 3, 5]] * 3, [12, 10, 2, 2] if version != "v1" else [10, 6, 2, 2, 2], 512, [24, 20, 4, 4] if version != "v1" else [16, 16, 4, 4, 4], 109, 256, 48000],
-            "32000": [513, 32, 192, 192, 768, 2, 6, 3, 0, "1", [3, 7, 11], [[1, 3, 5]] * 3, [10, 8, 2, 2] if version != "v1" else [10, 4, 2, 2, 2], 512, [20, 16, 4, 4] if version != "v1" else [16, 16, 4, 4, 4], 109, 256, 32000],
-        }
-        opt["config"] = config_map.get(str(sr), [])
-
-        opt.update(
-            {
-                "sr": sr,
-                "f0": int(pitch_guidance),
-                "version": version,
-                "creation_date": datetime.datetime.now().isoformat(),
-                "speakers_id": opt["config"][15] if len(opt["config"]) > 15 else 1,
-            }
-        )
-
-        torch.save(opt, final_pth_path)
-
-        return f" Successfully extracted and saved model to {final_pth_path} ..."
-
-    except Exception as error:
-        print(f"An error occurred extracting the model: {error}")
-        return f" Failed to extract model: {error}\n{traceback.format_exc()}"
 
 def extract_small_model_tab():
     with gr.Column():
@@ -98,13 +38,13 @@ def extract_small_model_tab():
             sr_input = gr.Dropdown(
                 label="Sample Rate of the model (sr)",
                 choices=[32000, 40000, 48000],
-                value=48000, 
+                value=48000,
                 type="value",
                 interactive=True,
                 scale=1
             )
             pitch_guidance_input = gr.Checkbox(
-                label="F0-guided model", 
+                label="F0-guided model",
                 value=True,
                 info="Check if the model was trained with pitch (F0) guidance.",
                 interactive=True,
@@ -119,6 +59,24 @@ def extract_small_model_tab():
                 scale=1
             )
 
+        with gr.Row():
+            vocoder_input = gr.Dropdown(
+                label="Vocoder (new format only)",
+                info="Used to build the config from the matching rvc/configs JSON.",
+                choices=["HiFi-GAN", "APEX-GAN", "RefineGAN", "RingFormer_v1", "RingFormer_v2", "Wavehax"],
+                value="HiFi-GAN",
+                interactive=True,
+                scale=1
+            )
+            format_input = gr.Dropdown(
+                label="Output Format",
+                info="New: 13-item config + vocoder_params. Legacy: old 18-item config map.",
+                choices=["New", "Legacy"],
+                value="New",
+                interactive=True,
+                scale=1
+            )
+
         extract_button = gr.Button("Extract Small Model", variant="primary")
 
         output_info = gr.Textbox(
@@ -126,7 +84,7 @@ def extract_small_model_tab():
             info="Status messages and final file path will be displayed here.",
             value="",
             max_lines=8,
-            interactive=False 
+            interactive=False
         )
 
         extract_button.click(
@@ -138,9 +96,12 @@ def extract_small_model_tab():
                 sr_input,
                 pitch_guidance_input,
                 version_input,
+                vocoder_input,
+                format_input,
             ],
             outputs=[output_info],
         )
+
 
 if __name__ == "__main__":
     with gr.Blocks() as demo:

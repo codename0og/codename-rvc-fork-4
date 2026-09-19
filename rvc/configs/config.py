@@ -30,6 +30,12 @@ arch_config_paths = {
         os.path.join("apex_gan", "40000.json"),
         os.path.join("apex_gan", "32000.json"),
     ],
+    "wavehax": [
+        os.path.join("wavehax", "48000.json"),
+        os.path.join("wavehax", "40000.json"),
+        os.path.join("wavehax", "32000.json"),
+        os.path.join("wavehax", "24000.json"),
+    ],
 }
 
 def singleton(cls):
@@ -126,6 +132,17 @@ class Config:
                 print(f"File not found: {full_config_path}")
 
         for config_path in arch_config_paths["apex_gan"]:
+            full_config_path = os.path.join("rvc", "configs", config_path)
+            try:
+                with open(full_config_path, "r") as f:
+                    config = json.load(f)
+                config["train"]["fp16_run"] = fp16_run_value
+                with open(full_config_path, "w") as f:
+                    json.dump(config, f, indent=4)
+            except FileNotFoundError:
+                print(f"File not found: {full_config_path}")
+
+        for config_path in arch_config_paths["wavehax"]:
             full_config_path = os.path.join("rvc", "configs", config_path)
             try:
                 with open(full_config_path, "r") as f:

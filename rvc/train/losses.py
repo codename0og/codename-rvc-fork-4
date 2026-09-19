@@ -4,6 +4,14 @@ from torch.nn import functional as F
 from torch import Tensor
 from typing import Tuple
 
+_MRSTFT_RESOLUTIONS_BY_SR = {
+    24000: ((512,  128, 512),  (1024, 256,  1024), (2048, 512,  2048)),
+    32000: ((512,  128, 512),  (1024, 256,  1024), (2048, 512,  2048)),
+    40000: ((1024, 256, 1024), (2048, 512,  2048), (4096, 1024, 4096)),
+    44100: ((1024, 256, 1024), (2048, 512,  2048), (4096, 1024, 4096)),
+    48000: ((1024, 256, 1024), (2048, 512,  2048), (4096, 1024, 4096)),
+}
+
 def phase_loss(x_fft: torch.Tensor, g_fft: torch.Tensor, reduction: str = 'mean') -> torch.Tensor:
     x_norm = x_fft / (x_fft.abs() + 1e-9)
     g_norm = g_fft / (g_fft.abs() + 1e-9)
@@ -36,39 +44,52 @@ def feature_loss(fmap_r, fmap_g):
     )
 
 
-def discriminator_loss(disc_real_outputs, disc_generated_outputs):
+def discriminator_loss(disc_real_outputs, disc_generated_outputs, use_hinge_adv_loss=False):
     """
     Compute the discriminator loss for real and generated outputs.
 
+    use_hinge_adv_loss=False: LSGAN (default).
+    use_hinge_adv_loss=True:  Hinge loss (bounded margin).
+
     Returns:
         Tuple of (total_loss, real_loss_sum, fake_loss_sum) aggregated across
-        all sub-discriminator heads (MPD periods, MSD scales, MRD resolutions).
+        all sub-discriminator heads.
     """
     loss = 0
     loss_real = 0
     loss_fake = 0
-    for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
-        r_loss = torch.mean((1 - dr.float()) ** 2)
-        g_loss = torch.mean(dg.float() ** 2)
-        loss += r_loss + g_loss
-        loss_real += r_loss
-        loss_fake += g_loss
+    if use_hinge_adv_loss:
+        for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+            r_loss = -torch.mean(torch.min(dr.float() - 1, torch.zeros_like(dr)))
+            g_loss = -torch.mean(torch.min(-dg.float() - 1, torch.zeros_like(dg)))
+            loss += r_loss + g_loss
+            loss_real += r_loss
+            loss_fake += g_loss
+    else:
+        for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+            r_loss = torch.mean((1 - dr.float()) ** 2)
+            g_loss = torch.mean(dg.float() ** 2)
+            loss += r_loss + g_loss
+            loss_real += r_loss
+            loss_fake += g_loss
 
     return loss, loss_real, loss_fake
 
 
-def generator_loss(disc_outputs):
+def generator_loss(disc_outputs, use_hinge_adv_loss=False):
     """
-    LSGAN Generator Loss:
+    LSGAN Generator Loss:   (1 - dg)^2
+    Hinge Generator Loss:   -dg
     """
     loss = 0
-    #gen_losses = []
     for dg in disc_outputs:
-        l = torch.mean((1 - dg.float()) ** 2)
-        # gen_losses.append(l.item())
+        if use_hinge_adv_loss:
+            l = -torch.mean(dg.float())
+        else:
+            l = torch.mean((1 - dg.float()) ** 2)
         loss += l
 
-    return loss #, gen_losses
+    return loss
 
 
 def envelope_loss(y, y_hat):
@@ -119,8 +140,7 @@ class MultiScaleSTFTLoss(nn.Module):
     """
     Multi-scale STFT loss for audio reconstruction.
 
-    Computes spectral convergence and log magnitude loss
-    at multiple STFT resolutions.
+    Computes spectral convergence and log magnitude loss at multiple STFT resolutions.
     """
 
     def __init__(
@@ -128,17 +148,46 @@ class MultiScaleSTFTLoss(nn.Module):
         fft_sizes: Tuple[int, ...] = (512, 1024, 2048),
         hop_sizes: Tuple[int, ...] = (128, 256, 512),
         win_sizes: Tuple[int, ...] = (512, 1024, 2048),
+        eps: float = 1e-8,
     ):
         super().__init__()
         self.fft_sizes = fft_sizes
         self.hop_sizes = hop_sizes
         self.win_sizes = win_sizes
+        self.eps = eps
+
+    @classmethod
+    def from_sr(
+        cls,
+        sr: int,
+        eps: float = 1e-8,
+    ) -> "MultiScaleSTFTLoss":
+        """
+        Build a MultiScaleSTFTLoss per given SR ( supported: 24, 32, 40, 44 and 48khz )
+        Example:
+            loss_fn = MultiScaleSTFTLoss.from_sr(sr=40000)
+        """
+        try:
+            resolutions = _MRSTFT_RESOLUTIONS_BY_SR[sr]
+        except KeyError:
+            raise ValueError(
+                f"MRSTFT doesn't support sr={sr}. "
+                f"Supported: {sorted(_MRSTFT_RESOLUTIONS_BY_SR)}"
+            )
+            
+        fft_sizes, hop_sizes, win_sizes = zip(*resolutions)
+        return cls(
+            fft_sizes=fft_sizes,
+            hop_sizes=hop_sizes,
+            win_sizes=win_sizes,
+            eps=eps,
+        )
 
     def _stft(self, x: torch.Tensor, fft_size: int, hop_size: int, win_size: int) -> torch.Tensor:
         """Compute STFT magnitude."""
 
         # [B, C, T] -> [B, T]
-        x = x.squeeze(1) 
+        x = x.squeeze(1)
 
         # Pad to avoid edge effects
         x = F.pad(x, (win_size // 2, win_size // 2), mode='reflect')
@@ -152,39 +201,23 @@ class MultiScaleSTFTLoss(nn.Module):
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """
-        Compute multi-scale STFT loss.
-
-        Per-sample spectral convergence with silence masking —
-        mute samples (||X||_F ≈ 0) are excluded since SC is undefined for zero-energy.
+        Compute multi-scale STFT log-magnitude L1 loss.
 
         Args:
-            pred: (B, T) predicted audio
-            target: (B, T) target audio
+            pred: (B, T) or (B, 1, T) predicted audio
+            target: (B, T) or (B, 1, T) target audio
         """
-        sc_loss = 0.0
         mag_loss = 0.0
+        n_valid_scales = 0
 
         for fft_size, hop_size, win_size in zip(self.fft_sizes, self.hop_sizes, self.win_sizes):
             pred_mag = self._stft(pred, fft_size, hop_size, win_size)      # [B, F, T]
             target_mag = self._stft(target, fft_size, hop_size, win_size)  # [B, F, T]
 
-            # Per-sample Frobenius norms
-            flat_target = target_mag.reshape(target_mag.size(0), -1)           # [B, F*T]
-            flat_diff = (target_mag - pred_mag).reshape(target_mag.size(0), -1)
-            target_nrg = torch.norm(flat_target, p=2, dim=1)                # [B]
-            diff_nrg = torch.norm(flat_diff, p=2, dim=1)                    # [B]
+            log_pred = torch.log(pred_mag.clamp(min=self.eps))
+            log_target = torch.log(target_mag.clamp(min=self.eps))
+            mag_loss += (log_pred - log_target).abs().mean()
 
-            # Mask out silent samples (SC is undefined for zero-energy)
-            mask = target_nrg > 1e-4
-            if mask.any():
-                sc_loss += (diff_nrg[mask] / target_nrg[mask]).mean()
+            n_valid_scales += 1
 
-            # Log magnitude loss — safe for all samples (clamp avoids -inf)
-            mag_loss += F.l1_loss(
-                torch.log(pred_mag.clamp(min=1e-5)),
-                torch.log(target_mag.clamp(min=1e-5)),
-            )
-
-        sc_loss = sc_loss / len(self.fft_sizes) if sc_loss != 0.0 else 0.0
-        mag_loss = mag_loss / len(self.fft_sizes)
-        return sc_loss + mag_loss
+        return mag_loss / n_valid_scales

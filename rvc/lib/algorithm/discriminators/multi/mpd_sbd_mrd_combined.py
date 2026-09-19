@@ -30,10 +30,11 @@ class MPD_MSD_MRD_Combined(torch.nn.Module):
     Multi-Period, Sub-Band and Multi-Resolution Discriminators.
     """
 
-    def __init__(self, segment_size_samples: int, use_spectral_norm: bool = False, use_checkpointing: bool = False, **multi_resolution_cfg):
+    def __init__(self, segment_size_samples: int, use_spectral_norm: bool = False, use_checkpointing: bool = False, hinge_disc_mode: bool = False, **multi_resolution_cfg):
         super().__init__()
         self.mrd_cfg = multi_resolution_cfg
         self.use_checkpointing = use_checkpointing
+        self.hinge_disc_mode = hinge_disc_mode
 
         periods = [2, 3, 5, 7, 11]
         #periods = [2, 3, 5, 7, 11, 17, 23, 37] # MPD carry style
@@ -45,8 +46,8 @@ class MPD_MSD_MRD_Combined(torch.nn.Module):
 
 
         self.discriminators = torch.nn.ModuleList(
-            [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
-            + [DiscriminatorR(self.mrd_cfg, resolution) for resolution in self.resolutions]
+            [DiscriminatorP(p, use_spectral_norm=use_spectral_norm, hinge_disc_mode=hinge_disc_mode) for p in periods]
+            + [DiscriminatorR(self.mrd_cfg, resolution, hinge_disc_mode=hinge_disc_mode) for resolution in self.resolutions]
         )
         self.sbd = SBD(segment_size_samples, use_spectral_norm=use_spectral_norm)
 
@@ -136,9 +137,11 @@ class DiscriminatorP(torch.nn.Module):
         kernel_size: int = 5,
         stride: int = 3,
         use_spectral_norm: bool = False,
+        hinge_disc_mode: bool = False,
     ):
         super().__init__()
         self.period = period
+        self.hinge_disc_mode = hinge_disc_mode
         norm_f = spectral_norm if use_spectral_norm else weight_norm
 
         in_channels = [1, 32, 128, 512, 1024]
@@ -175,15 +178,17 @@ class DiscriminatorP(torch.nn.Module):
             x = self.lrelu(conv(x))
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
         return x, fmap
 
 
 class DiscriminatorR(nn.Module):
-    def __init__(self, cfg: AttrDict, resolution: List[List[int]]):
+    def __init__(self, cfg: AttrDict, resolution: List[List[int]], hinge_disc_mode: bool = False):
         super().__init__()
         self.cfg = cfg
+        self.hinge_disc_mode = hinge_disc_mode
 
         self.resolution = resolution
         assert len(self.resolution) == 3, f"MRD layer requires list with len=3, got {self.resolution}"
@@ -263,7 +268,8 @@ class DiscriminatorR(nn.Module):
             x = F.leaky_relu(x, self.lrelu_slope, inplace=LRELU_INPLACE)
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
 
         return x, fmap

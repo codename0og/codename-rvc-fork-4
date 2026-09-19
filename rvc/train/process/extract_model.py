@@ -24,6 +24,57 @@ def replace_keys_in_dict(d, old_key_part, new_key_part):
     return updated_dict
 
 
+def build_synth_config(hps, vocoder):
+    """
+    Builds the (config_list, vocoder_params) pair from an HParams config.
+    """
+    config_list = [
+        hps.data.filter_length // 2 + 1,
+        hps.train.segment_size // hps.data.hop_length,
+        hps.model.inter_channels,
+        hps.model.hidden_channels,
+        hps.model.text_enc_filter_channels,
+        hps.model.text_enc_hidden_dim,
+        hps.model.text_enc_n_heads,
+        hps.model.text_enc_n_layers,
+        hps.model.text_enc_kernel_size,
+        hps.model.text_enc_p_dropout,
+        hps.model.gin_channels,
+        hps.model.spk_embed_dim,
+        hps.data.sample_rate,
+    ]
+
+    if vocoder == "Wavehax":
+        vocoder_params = {
+            "convnext_channels": hps.model.convnext_channels,
+            "convnext_expansion": hps.model.convnext_expansion,
+            "convnext_kernel_size": hps.model.convnext_kernel_size,
+            "convnext_num_blocks": hps.model.convnext_num_blocks,
+            "n_fft": hps.model.n_fft,
+            "framewise_norm": hps.model.framewise_norm,
+        }
+    elif vocoder in ["RingFormer_v1", "RingFormer_v2"]:
+        vocoder_params = {
+            "gen_istft_n_fft": hps.model.gen_istft_n_fft,
+            "gen_istft_hop_size": hps.model.gen_istft_hop_size,
+            "resblock_kernel_sizes": hps.model.resblock_kernel_sizes,
+            "resblock_dilation_sizes": hps.model.resblock_dilation_sizes,
+            "upsample_rates": hps.model.upsample_rates,
+            "upsample_initial_channel": hps.model.upsample_initial_channel,
+            "upsample_kernel_sizes": hps.model.upsample_kernel_sizes,
+        }
+    else:  # HiFi-GAN, APEX-GAN and RefineGAN
+        vocoder_params = {
+            "resblock_kernel_sizes": hps.model.resblock_kernel_sizes,
+            "resblock_dilation_sizes": hps.model.resblock_dilation_sizes,
+            "upsample_rates": hps.model.upsample_rates,
+            "upsample_initial_channel": hps.model.upsample_initial_channel,
+            "upsample_kernel_sizes": hps.model.upsample_kernel_sizes,
+        }
+
+    return config_list, vocoder_params
+
+
 def extract_model(
     ckpt,
     sr,
@@ -50,42 +101,22 @@ def extract_model(
                 vocoder_architecture = data.get("vocoder_architecture", None)
         else:
             dataset_length = None
+            embedder_model = None
+            speakers_id = 1
+            vocoder_architecture = None
 
         with open(os.path.join(now_dir, "assets", "config.json"), "r") as f:
             data = json.load(f)
             model_author = data.get("model_author", None)
 
-        opt = OrderedDict(
-            weight={
-                key: value.half() for key, value in ckpt.items() if "enc_q" not in key
-            }
-        )
+        opt = OrderedDict(weight={key: value.half() for key, value in ckpt.items() if "enc_q" not in key})
 
-        # Base configuration list
-        config_list = [
-            hps.data.filter_length // 2 + 1,
-            32,
-            hps.model.inter_channels,
-            hps.model.hidden_channels,
-            hps.model.filter_channels,
-            hps.model.n_heads,
-            hps.model.n_layers,
-            hps.model.kernel_size,
-            hps.model.p_dropout,
-            hps.model.resblock,
-            hps.model.resblock_kernel_sizes,
-            hps.model.resblock_dilation_sizes,
-            hps.model.upsample_rates,
-            hps.model.upsample_initial_channel,
-            hps.model.upsample_kernel_sizes,
-            hps.model.spk_embed_dim,
-            hps.model.gin_channels,
-            hps.data.sample_rate,
-        ]
+        # Base configuration list + vocoder-specific params
+        config_list, vocoder_params = build_synth_config(hps, vocoder)
 
         # Assigning to opt config
         opt["config"] = config_list
-
+        opt["vocoder_params"] = vocoder_params
 
         opt["epoch"] = epoch
         opt["step"] = step
@@ -103,12 +134,6 @@ def extract_model(
         opt["speakers_id"] = speakers_id
         opt["vocoder"] = vocoder
         opt["vocoder_architecture"] = vocoder_architecture
-
-        if vocoder in ["RingFormer_v1", "RingFormer_v2"]:
-            opt["ringformer_istft"] = [
-                hps.model.gen_istft_n_fft,
-                hps.model.gen_istft_hop_size,
-            ]
 
         # Since fork uses new API for weight norm ( parametrizations )
         # and mainline RVC ( Original ), W-okada and such rely on old API, we're performing keys conversion.

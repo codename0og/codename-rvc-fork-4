@@ -329,11 +329,11 @@ def si_sdr(preds, target, eps=1e-8):
     return si_sdr_value.mean()
 
 
-def wave_to_mel(config, waveform, half, num_mels=None):
+def wave_to_mel(config, waveform, half):
     mel_spec = mel_spectrogram_torch(
         waveform.float().squeeze(1),
         config.data.filter_length,
-        num_mels if num_mels is not None else config.data.n_mel_channels,
+        config.data.n_mel_channels,
         config.data.sample_rate,
         config.data.hop_length,
         config.data.win_length,
@@ -433,18 +433,18 @@ def print_init_setup(
 
         # Learning rate scheduler check:
         if lr_scheduler_g != "none":
-            if lr_scheduler_g != "cosine annealing":
-                print(f"    ██████  LR scheduler (G): {lr_scheduler_g}, gamma: {exp_decay_gamma_g}")
+            if "cosine annealing" in lr_scheduler_g:
+                print(f"    ██████  LR scheduler (G): {lr_scheduler_g}")
             else:
-                print(f"    ██████  LR scheduler (G): cosine annealing")
+                print(f"    ██████  LR scheduler (G): {lr_scheduler_g}, gamma: {exp_decay_gamma_g}")
         else:
             print(f"    ██████  LR scheduler (G): Disabled")
 
         if lr_scheduler_d != "none":
-            if lr_scheduler_d != "cosine annealing":
-                print(f"    ██████  LR scheduler (D): {lr_scheduler_d}, gamma: {exp_decay_gamma_d}")
+            if "cosine annealing" in lr_scheduler_d:
+                print(f"    ██████  LR scheduler (D): {lr_scheduler_d}")
             else:
-                print(f"    ██████  LR scheduler (D): cosine annealing")
+                print(f"    ██████  LR scheduler (D): {lr_scheduler_d}, gamma: {exp_decay_gamma_d}")
         else:
             print(f"    ██████  LR scheduler (D): Disabled")
 

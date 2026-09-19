@@ -102,6 +102,7 @@ class CoMBD_SBD_MRD_Combined(nn.Module):
         sample_rate: int,
         segment_size_samples: int,
         use_spectral_norm: bool = False,
+        hinge_disc_mode: bool = False,
         resolutions: Optional[List[List[int]]] = None,
         mrd_cfg: Optional[AttrDict] = None,
     ):
@@ -118,7 +119,7 @@ class CoMBD_SBD_MRD_Combined(nn.Module):
         self.combd = CoMBD(use_spectral_norm=use_spectral_norm)
         self.sbd = SBD(segment_size_samples=segment_size_samples, use_spectral_norm=use_spectral_norm)
         self.mrd = nn.ModuleList([
-            DiscriminatorR(cfg=mrd_cfg, resolution=res) for res in resolutions
+            DiscriminatorR(cfg=mrd_cfg, resolution=res, hinge_disc_mode=hinge_disc_mode) for res in resolutions
         ])
 
         # Register the discs
@@ -357,9 +358,10 @@ class SBD(nn.Module):
 
 
 class DiscriminatorR(nn.Module):
-    def __init__(self, cfg: AttrDict, resolution: List[List[int]]):
+    def __init__(self, cfg: AttrDict, resolution: List[List[int]], hinge_disc_mode: bool = False):
         super().__init__()
         self.cfg = cfg
+        self.hinge_disc_mode = hinge_disc_mode
 
         self.resolution = resolution
         assert len(self.resolution) == 3, f"MRD layer requires list with len=3, got {self.resolution}"
@@ -441,7 +443,8 @@ class DiscriminatorR(nn.Module):
             x = F.leaky_relu(x, self.lrelu_slope, inplace=True)
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
 
         return x, fmap

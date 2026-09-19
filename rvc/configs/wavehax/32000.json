@@ -1,0 +1,46 @@
+{
+    "train": {
+        "seed": 1234,
+        "learning_rate_g": 0.0001,
+        "learning_rate_d": 0.0001,
+        "betas": [0.8, 0.99],
+        "eps": 1e-09,
+        "fp16_run": true,
+        "lr_decay": 0.999875,
+        "segment_size": 12800,
+        "c_mel": 45,
+        "c_kl": 1.0
+    },
+    "data": {
+        "max_wav_value": 32768.0,
+        "sample_rate": 32000,
+        "filter_length": 1024,
+        "hop_length": 320,
+        "win_length": 1024,
+        "n_mel_channels": 80,
+        "mel_fmin": 0.0,
+        "mel_fmax": null
+    },
+    "model": {
+        "inter_channels": 192,
+        "hidden_channels": 192,
+        "text_enc_filter_channels": 768,
+        "text_enc_hidden_dim": 768,
+        "text_enc_n_heads": 2,
+        "text_enc_n_layers": 6,
+        "text_enc_kernel_size": 3,
+        "text_enc_p_dropout": 0,
+        "gin_channels": 256,
+        "spk_embed_dim": 109,
+        "use_spectral_norm": false,
+        "convnext_channels": 32,
+        "convnext_expansion": 2,
+        "convnext_kernel_size": [15, 7],
+        "convnext_num_blocks": 8,
+        "n_fft": 640,
+        "framewise_norm": false
+    },
+    "mrd": {
+        "resolutions": [[1024, 256, 1024], [2048, 512, 2048], [512, 128, 512]]
+    }
+}

@@ -1980,6 +1980,7 @@ def parse_arguments():
             "ringformer_v1",
             "ringformer_v2",
             "apex_gan",
+            "wavehax",
         ],
         default="hifi",
     )
@@ -2018,7 +2019,7 @@ def parse_arguments():
         "--vocoder",
         type=str,
         help="Vocoder name",
-        choices=["HiFi-GAN", "APEX-GAN", "RefineGAN", "RingFormer_v1", "RingFormer_v2"],
+        choices=["HiFi-GAN", "APEX-GAN", "RefineGAN", "RingFormer_v1", "RingFormer_v2", "Wavehax"],
         default="HiFi-GAN",
     )
     train_parser.add_argument(
@@ -2210,15 +2211,15 @@ def parse_arguments():
     train_parser.add_argument(
         "--lr_scheduler_g",
         type=str,
-        choices=["exp decay step", "exp decay epoch", "cosine annealing", "none"],
-        help="Pick a LR scheduler for generator. Viable: exp decay step, exp decay epoch, cosine annealing, none ",
+        choices=["exp decay step", "exp decay epoch", "cosine annealing step", "none"],
+        help="Pick a LR scheduler for generator. Viable: exp decay step, exp decay epoch, cosine annealing step, none ",
         default="exp decay",
     )
     train_parser.add_argument(
         "--lr_scheduler_d",
         type=str,
-        choices=["exp decay step", "exp decay epoch", "cosine annealing epoch", "none"],
-        help="Pick a LR scheduler for discriminator. Viable: exp decay step, exp decay epoch, cosine annealing, none ",
+        choices=["exp decay step", "exp decay epoch", "cosine annealing step", "none"],
+        help="Pick a LR scheduler for discriminator. Viable: exp decay step, exp decay epoch, cosine annealing step, none ",
         default="exp decay step",
     )
     train_parser.add_argument(

@@ -17,6 +17,10 @@ VOCODER_INFO_FORK = textwrap.dedent("""\
     - **Arch overview:** Pitch-Conditioned Snake ResBlocks + Conv-iSTFT Hybrid architecture.
     - **COMPATIBILITY:** Offline: This Fork. Streaming: None atm.
     
+    **Wavehax:**
+    - **Arch overview:** Aliasing-free time-frequency vocoder. ConvNeXt2d blocks estimate a complex spectrogram from a harmonic prior ( F0-driven PCPH / FusedDirichlet excitation ) + mel features, with the waveform reconstructed via iSTFT. ( Yoneyama et al., Nagoya University )
+    - **COMPATIBILITY:** Offline: This Fork. Streaming: None atm.
+    
     **NOTES:**
     **( Offline = Static inference/Covers, Streaming = Real-Time voice changers )**
     **( Each Vocoder and its supported sample rates require appropriate pretrained models )**
@@ -193,7 +197,7 @@ SPECTRAL_LOSS_INFO = textwrap.dedent("""\
 LR_SCHEDULER_INFO = textwrap.dedent("""\
 - **exp decay:** Decays the lr exponentially - **Safe default.**
 **( 'step' variant decays per step, 'epoch' per epoch. )**
-- **cosine annealing:** Cosine annealing schedule - **Optional alternative.**
+- **cosine annealing step:** Cosine annealing to 0 over `cosine_step_t_max` steps (Wavehax upstream default: 1M). **Optional alternative.**
 - **none:** No scheduler - **For debugging or developing.**
 """)
 

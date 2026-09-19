@@ -18,7 +18,7 @@ from torch.nn.utils.parametrize import is_parametrized, remove_parametrizations
 import torch.nn.functional as F
 from torch.amp import autocast  # guard
 
-from rvc.lib.algorithm.generators.apex_gan_modules import FusedDirichlet, PchipF0UpsamplerTorch
+from rvc.lib.algorithm.generators.apex_gan_modules import FusedDirichlet, get_pchip_upsampler
 
 
 def get_conv1d_padding(kernel_size, dilation=1):
@@ -145,7 +145,7 @@ def pcph_generator(
         zeros = torch.zeros((batch, 1, frames * hop_length), device=device)
         return zeros, zeros
 
-    upsampler = PchipF0UpsamplerTorch(scale_factor=hop_length).to(device)
+    upsampler = get_pchip_upsampler(hop_length, device)
     f0_upsampled = upsampler(f0)
 
     voiced_mask = (f0_upsampled > 1.0).float()

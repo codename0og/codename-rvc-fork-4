@@ -137,6 +137,7 @@ train_dtype = torch.float16 if config.train.fp16_run else torch.float32
 global_step = 0
 warmup_completed = False
 from_scratch = False
+
 use_lr_scheduler_g = lr_scheduler_g != "none"
 use_lr_scheduler_d = lr_scheduler_d != "none"
 
@@ -152,37 +153,14 @@ force_from_scratch = False
 strict_load = True
 
 clip_grad_norm_override = False
-clip_grad_norm_override_value_g = 100
-clip_grad_norm_override_value_d = 100
+clip_grad_norm_override_value_g = 10
+clip_grad_norm_override_value_d = 10
 
-# linear-warmup in steps. 0 = disabled
+# LR linear-warmup in steps. 0 = disabled
 warmup_steps = 0
 
-# Loss swap: L1 mel -> multi-scale mel transition over N steps (kicks in at resume)
-swap_l1_to_ms = False  # Set True to swap from L1 mel loss to multi-scale mel loss
-swap_duration_steps = 500  # Steps over which the transition runs
-swap_start_step = 0  # Filled at resume: global_step when the swap was enabled
-swap_completed = False
-
-# Freezes the entire VAE frontend ( enc_p / enc_q / flow )
-freeze_vae = False # If true, lets only vocoder ( dec ), spk embedding and discriminator learn
-
-# ----  Decoder / vocoder per-layer tuning ( freezing + differential LR )  ----
-decoder_plan = {
-    "vocoder": None,  # "VOCODER" or None ( applies to any vocoder )
-    "conv_pre":        {"freeze": False, "lr": 1.0},
-    "cond":            {"freeze": False, "lr": 1.0},
-    "ups":             {"freeze": False, "lr": 1.0},
-    "exc_proj":        {"freeze": False, "lr": 1.0},
-    "fusion_proj":     {"freeze": False, "lr": 1.0},
-    "adain_resblocks": {"freeze": False, "lr": 1.0},
-    "conv_post":       {"freeze": False, "lr": 1.0},
-}
-
-# ----  Global LR scales  ----
-# Multipliers of the base LR ( 0.1 = 10%, 1.0 = 100% ).
-dec_lr_scale = None  # the entire decoder/vocoder 
-vae_lr_scale = None  # the whole VAE frontend ( enc_p / enc_q / flow / emb_g )
+# KL linear-warmup in steps. 0 = disabled. Ramps kl_beta from 0 → 1.0 over N steps.
+kl_warmup_steps = 0
 
 # ----  Resume LR override  ----
 resume_lr = None  # e.g. 5e-5 ( None = Override disabled. )
@@ -192,47 +170,20 @@ resume_lr_target = "full"  # Pick what you want it applied to: "g", "d" or "full
 # False = Per-epoch budget, re-binned to per-step so the total decay per epoch equals "exp decay epoch" ( VITS-style ) ~ Default
 exp_decay_step_raw = False
 
+# Cosine annealing horizon in steps ( Wavehax upstream: 1,000,000 ). lr -> 0 at this step.
+cosine_step_t_max = 1000000
 
 # ----  EXPERIMENTAL  ----
 use_sid_swap = False  # Allows to finetune using a different base-speaker
 custom_sid = 1
 
-# Vocoder-only training: bypasses the VAE frontend entirely ( no cvec feats ), uses mel specs.
-train_voc_only = False
+use_hinge_adv_loss = False  # use Hinge adversarial loss instead of LSGAN
+hinge_disc_mode = use_hinge_adv_loss  # discriminators exclude conv_post logits from fmaps
 
 ##################################################################
 
 import logging
 logging.getLogger("torch").setLevel(logging.ERROR)
-
-
-class NullDiscriminator(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self._dummy = nn.Parameter(torch.zeros(1), requires_grad=True)
-
-    def forward(self, y: torch.Tensor, y_hat: torch.Tensor):
-        b = y.shape[0]
-        grad_anchor = self._dummy * 0
-        ones = torch.ones(b, device=y.device)  + grad_anchor
-        zeros = torch.zeros(b, device=y.device) + grad_anchor
-        fake_fmap = [grad_anchor.expand(b)]
-        return [ones], [zeros], fake_fmap, fake_fmap
-
-def univhd_project_gamma(net_d, vocoder, rank, global_step):
-    if vocoder != "APEX-GAN":
-        return
-    disc = net_d.module if hasattr(net_d, "module") else net_d
-    gamma_val = None
-    with torch.no_grad():
-        for d in disc.discriminators:
-            if hasattr(d, "harmonic_filter"):
-                # Clamp the value
-                d.harmonic_filter.gamma.clamp_(min=1.0)
-                # Store it for printing
-                gamma_val = d.harmonic_filter.gamma.item()
-    if rank == 0 and global_step % 100 == 0 and gamma_val is not None:
-        print(f"[UnivHD] gamma: {gamma_val:.6f}")
 
 class EarlyStopSignalHandler:
     def __init__(self):
@@ -301,7 +252,7 @@ def prepare_dataloaders(config, n_gpus, rank, batch_size, build_extra_d_loader=F
         TextAudioLoaderMultiNSFsid
     )
 
-    train_dataset = TextAudioLoaderMultiNSFsid(config.data, voc_only=train_voc_only, n_mel_bins=config.model.inter_channels)
+    train_dataset = TextAudioLoaderMultiNSFsid(config.data)
     train_sampler = DistributedBucketSampler(
         train_dataset,
         batch_size * n_gpus,
@@ -311,7 +262,7 @@ def prepare_dataloaders(config, n_gpus, rank, batch_size, build_extra_d_loader=F
         shuffle=True
     )
 
-    collate_fn = TextAudioCollateMultiNSFsid(voc_only=train_voc_only)
+    collate_fn = TextAudioCollateMultiNSFsid()
     train_loader = DataLoader(
         train_dataset,
         num_workers=4,
@@ -350,15 +301,15 @@ def prepare_dataloaders(config, n_gpus, rank, batch_size, build_extra_d_loader=F
 def get_g_model(config, sample_rate, vocoder, use_checkpointing):
     from rvc.lib.algorithm.synthesizers import Synthesizer
     return Synthesizer(
-        config.data.filter_length // 2 + 1,
-        config.train.segment_size // config.data.hop_length,
+        spec_channels = config.data.filter_length // 2 + 1,
+        segment_size = config.train.segment_size // config.data.hop_length,
         **config.model,
-        use_f0 = True,
         sr = sample_rate,
+        use_f0 = True,
         vocoder = vocoder,
-        checkpointing = use_checkpointing,
         use_2_sample_kl = use_2_sample_kl,
         train_voc_only = train_voc_only,
+        checkpointing = use_checkpointing,
     )
 
 def get_d_model(config, vocoder, use_checkpointing):
@@ -368,6 +319,7 @@ def get_d_model(config, vocoder, use_checkpointing):
         return MPD_MSD_MRD_Combined(
             config.model.use_spectral_norm,
             use_checkpointing=use_checkpointing,
+            hinge_disc_mode=hinge_disc_mode,
             **dict(config.mrd)
         )
     elif vocoder == "APEX-GAN":
@@ -377,12 +329,25 @@ def get_d_model(config, vocoder, use_checkpointing):
             # config.train.segment_size,
             # config.model.use_spectral_norm,
             # use_checkpointing=use_checkpointing,
+            # hinge_disc_mode=hinge_disc_mode,
             # **dict(config.mrd)
         # )
+
+
+        # from rvc.lib.algorithm.discriminators.multi import MPD_MRD_UnivHD_Combined
+        # return MPD_MRD_UnivHD_Combined(
+            # sample_rate=config.data.sample_rate,
+            # use_spectral_norm=config.model.use_spectral_norm,
+            # use_checkpointing=use_checkpointing,
+            # hinge_disc_mode=hinge_disc_mode,
+            # **dict(config.mrd)
+        # )
+
         from rvc.lib.algorithm.discriminators.multi import MPD_MSD_Combined_Extra
         return MPD_MSD_Combined_Extra(
             config.model.use_spectral_norm,
             use_checkpointing=use_checkpointing,
+            hinge_disc_mode=hinge_disc_mode,
         )
 
         '''
@@ -395,6 +360,7 @@ def get_d_model(config, vocoder, use_checkpointing):
             # sample_rate=config.data.sample_rate,
             # segment_size_samples=config.train.segment_size,
             # use_spectral_norm=config.model.use_spectral_norm,
+            # hinge_disc_mode=hinge_disc_mode,
         # )
 
         '''
@@ -407,14 +373,8 @@ def get_d_model(config, vocoder, use_checkpointing):
             # sample_rate=config.data.sample_rate,
             # segment_size_samples=config.train.segment_size,
             # use_spectral_norm=config.model.use_spectral_norm,
+            # hinge_disc_mode=hinge_disc_mode,
         # )
-
-
-        '''
-        Dummy discriminator - only for debugging / isolated generator tests
-        '''
-        # return NullDiscriminator()
-
 
         '''
         CoMBD + SBD + MRD preset; Heavy, cannot test it reliably on 12 gig card.
@@ -424,16 +384,26 @@ def get_d_model(config, vocoder, use_checkpointing):
             # sample_rate=config.data.sample_rate,
             # segment_size_samples=config.train.segment_size,
             # use_spectral_norm=config.model.use_spectral_norm,
+            # hinge_disc_mode=hinge_disc_mode,
             # **dict(config.mrd)
         # )
 
-
+    elif vocoder == "Wavehax":
+        from rvc.lib.algorithm.discriminators.multi import MPD_MRD_Combined
+        # MPD + MRD ( unified )
+        return MPD_MRD_Combined(
+            config.model.use_spectral_norm,
+            use_checkpointing=use_checkpointing,
+            hinge_disc_mode=hinge_disc_mode,
+            **dict(config.mrd)
+        )
     elif vocoder == "RefineGAN":
         from rvc.lib.algorithm.discriminators.multi import MPD_MSD_MRD_Combined
         # MPD + MSD + MRD ( unified )
         return MPD_MSD_MRD_Combined(
             config.model.use_spectral_norm,
             use_checkpointing=use_checkpointing,
+            hinge_disc_mode=hinge_disc_mode,
             **dict(config.mrd)
         )
     else: # For NSF HiFi-GAN
@@ -441,12 +411,13 @@ def get_d_model(config, vocoder, use_checkpointing):
         # MPD + MSD ( unified ) - Original RVC Setup
         return MPD_MSD_Combined(
             config.model.use_spectral_norm,
-            use_checkpointing=use_checkpointing
+            use_checkpointing=use_checkpointing,
+            hinge_disc_mode=hinge_disc_mode
         )
 
 
-def _make_optimizer(model, choice, lr, num_epochs=None, num_batches=None, param_groups=None):
-    params = param_groups if param_groups is not None else filter(lambda p: p.requires_grad, model.parameters())
+def _make_optimizer(model, choice, lr, num_epochs=None, num_batches=None):
+    params = filter(lambda p: p.requires_grad, model.parameters())
 
     if choice == "AdamW":
         return torch.optim.AdamW(params, lr=lr, betas=(0.8, 0.99), eps=1e-9, weight_decay=0.01, fused=True)
@@ -481,70 +452,6 @@ def _make_optimizer(model, choice, lr, num_epochs=None, num_batches=None, param_
         raise ValueError(f"Unknown optimizer choice: {choice}")
 
 
-def active_decoder_plan():
-    """
-    Return the decoder_plan entries if the plan targets the current training vocoder,
-    else an empty dict.
-    """
-    target = decoder_plan.get("vocoder")
-    if target is not None and target != vocoder:
-        return {}
-    return {k: v for k, v in decoder_plan.items() if k != "vocoder"}
-
-
-def build_decoder_param_groups(net_g, base_lr):
-    """
-    Build optimizer param groups with differential LR for decoder components.
-
-    Per-part LR scales come from `decoder_plan`
-    any decoder layer NOT listed there falls back to `dec_lr_scale`.
-    Returns None if no LR scales are configured.
-    """
-    model = net_g.module if hasattr(net_g, "module") else net_g
-    dec = getattr(model, "dec", None)
-    if dec is None:
-        return None
-
-    plan = active_decoder_plan()
-
-    any_scale = (
-        dec_lr_scale is not None
-        or vae_lr_scale is not None
-        or any(spec.get("lr") is not None and spec["lr"] != 1.0 for spec in plan.values())
-    )
-    if not any_scale:
-        return None
-
-    def scale_for(name):
-        """Effective LR scale for a decoder parameter name."""
-        for part, spec in plan.items():
-            if name.startswith(f"{part}.") and spec.get("lr") is not None:
-                return spec["lr"]
-        return dec_lr_scale if dec_lr_scale is not None else 1.0
-
-    # scale -> [params]  ( same scale == same effective LR )
-    groups = {}
-
-    def add(param, scale):
-        groups.setdefault(scale, []).append(param)
-
-    # Decoder params, each bucketed by its effective scale.
-    for name, param in dec.named_parameters():
-        if param.requires_grad:
-            add(param, scale_for(name))
-
-    # Everything outside `dec.` (enc_p / enc_q / flow / emb_g).
-    rest_scale = vae_lr_scale if vae_lr_scale is not None else 1.0
-    for name, param in model.named_parameters():
-        if not name.startswith("dec.") and param.requires_grad:
-            add(param, rest_scale)
-
-    return [
-        {"params": params, "lr": base_lr * scale, "lr_scale": scale}
-        for scale, params in groups.items()
-    ]
-
-
 def get_optimizers(
     net_g,
     net_d,
@@ -561,51 +468,10 @@ def get_optimizers(
     lr_d = custom_lr_d if use_custom_lr else config.train.learning_rate_d
     num_batches = len(train_loader)
 
-    g_param_groups = build_decoder_param_groups(net_g, lr_g)
-
-    optim_g = _make_optimizer(net_g, optimizer_choice_g, lr_g, num_epochs=total_epoch_count, num_batches=num_batches, param_groups=g_param_groups)
+    optim_g = _make_optimizer(net_g, optimizer_choice_g, lr_g, num_epochs=total_epoch_count, num_batches=num_batches)
     optim_d = _make_optimizer(net_d, optimizer_choice_d, lr_d, num_epochs=total_epoch_count, num_batches=num_batches)
 
     return optim_g, optim_d
-
-
-def apply_decoder_freezes(net_g, rank):
-    """
-    Apply decoder / vocoder layer freezing for fine-tuning.
-
-    Drives everything off `decoder_plan` and the standalone `freeze_vae` flag.
-    """
-    model = net_g.module if hasattr(net_g, "module") else net_g
-    dec = getattr(model, "dec", None)
-    if dec is None:
-        return
-
-    plan = active_decoder_plan()
-
-    frozen_parts = []
-    frozen_params = 0
-
-    for attr_name, spec in plan.items():
-        if spec.get("freeze") and hasattr(dec, attr_name):
-            module = getattr(dec, attr_name)
-            for param in module.parameters():
-                param.requires_grad = False
-                frozen_params += param.numel()
-            frozen_parts.append(attr_name)
-
-    # Freeze the VAE frontend ( enc_p / enc_q / flow ), keep spk embedding trainable.
-    if freeze_vae:
-        for name, param in model.named_parameters():
-            if not name.startswith("dec.") and not name.startswith("emb_g.") and param.requires_grad:
-                param.requires_grad = False
-                frozen_params += param.numel()
-        frozen_parts.append("VAE (enc_p/enc_q/flow, emb_g kept trainable)")
-
-    if rank == 0:
-        if frozen_parts:
-            print(f"[INIT] Decoder frozen: {', '.join(frozen_parts)} ({frozen_params:,} params)")
-        else:
-            print("[INIT] Decoder: no layers frozen")
 
 
 def apply_resume_lr_override(optim_g, optim_d=None):
@@ -616,8 +482,7 @@ def apply_resume_lr_override(optim_g, optim_d=None):
     and BEFORE prepare_schedulers (so the schedulers snapshot the new
     initial_lr as their base). Each group's saved decay ratio ( current /
     initial ) is preserved, so the LR schedule keeps its position while the
-    value restarts at resume_lr x its per-group lr_scale ( baked in by
-    build_decoder_param_groups; 1.0 fallback for the default single group ).
+    value restarts at resume_lr.
     `resume_lr_target` picks which side(s) it applies to: "full", "g", or "d".
     """
     if resume_lr is None:
@@ -633,10 +498,8 @@ def apply_resume_lr_override(optim_g, optim_d=None):
             saved_lr = param_group.get("lr", 0.0)
             saved_initial = param_group.get("initial_lr", 0.0)
             decay = (saved_lr / saved_initial) if saved_initial else 1.0
-            scale = param_group.get("lr_scale", 1.0)
-            new_lr = resume_lr * scale
-            param_group["lr"] = new_lr
-            param_group["initial_lr"] = new_lr / decay if decay else new_lr
+            param_group["lr"] = resume_lr
+            param_group["initial_lr"] = resume_lr / decay if decay else resume_lr
 
     parts = []
     for optim, label in optims:
@@ -681,9 +544,6 @@ def load_models_and_optimizers(config, pretrainG, pretrainD, vocoder, use_checkp
 
             # Move the models to an appropriate device ( And optionally wrap with DDP for multi-gpu )
             net_g, net_d = setup_models_for_training(net_g, net_d, device, device_id, n_gpus)
-
-            # Apply decoder / vocoder layer freezes ( for fine-tuning )
-            apply_decoder_freezes(net_g, rank)
 
             # Init the optimizers
             optim_g, optim_d = get_optimizers(net_g, net_d, config, optimizer_choice_g, optimizer_choice_d, custom_lr_g, custom_lr_d, use_custom_lr, total_epoch_count, train_loader)
@@ -750,9 +610,6 @@ def load_models_and_optimizers(config, pretrainG, pretrainD, vocoder, use_checkp
         # Load the models and optionally wrap with DDP
         net_g, net_d = setup_models_for_training(net_g, net_d, device, device_id, n_gpus)
 
-        # Apply decoder / vocoder layer freezes ( for fine-tuning )
-        apply_decoder_freezes(net_g, rank)
-
         # Init the optimizers
         optim_g, optim_d = get_optimizers(net_g, net_d, config, optimizer_choice_g, optimizer_choice_d, custom_lr_g, custom_lr_d, use_custom_lr, total_epoch_count, train_loader)
 
@@ -792,9 +649,9 @@ def prepare_schedulers(
             scheduler_g = torch.optim.lr_scheduler.ExponentialLR(
                 optim_g, gamma=exp_decay_gamma_g_step, last_epoch=scheduler_resume_step
             )
-        elif lr_scheduler_g == "cosine annealing epoch":
+        elif lr_scheduler_g == "cosine annealing step":
             scheduler_g = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optim_g, T_max=total_epoch_count, eta_min=3e-5, last_epoch=scheduler_resume_epoch
+                optim_g, T_max=cosine_step_t_max, eta_min=0.0, last_epoch=scheduler_resume_step
             )
 
     if use_lr_scheduler_d:
@@ -810,9 +667,9 @@ def prepare_schedulers(
             scheduler_d = torch.optim.lr_scheduler.ExponentialLR(
                 optim_d, gamma=exp_decay_gamma_d_step, last_epoch=scheduler_resume_step
             )
-        elif lr_scheduler_d == "cosine annealing epoch":
+        elif lr_scheduler_d == "cosine annealing step":
             scheduler_d = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optim_d, T_max=total_epoch_count, eta_min=3e-5, last_epoch=scheduler_resume_epoch
+                optim_d, T_max=cosine_step_t_max, eta_min=0.0, last_epoch=scheduler_resume_step
             )
 
     return scheduler_g, scheduler_d
@@ -825,31 +682,6 @@ def get_reference_sample(train_loader, device, config):
         os.path.isfile(os.path.join(reference_path, "ref_f0c.npy")),
         os.path.isfile(os.path.join(reference_path, "ref_f0f.npy")),
     ])
-
-    if train_voc_only:
-        print("[REFERENCE] Vocoder-only mode: fetching mel + f0 reference from train_loader.")
-        info = next(iter(train_loader))
-        _, _, pitch, pitchf, spec, _, _, _, sid = info
-
-        pitch = pitch[0:1].to(device)
-        pitchf = pitchf[0:1].to(device)
-        spec = spec[0:1].to(device)
-        sid = sid[0:1].to(device)
-
-        batch_indices = []
-        for batch in train_loader.batch_sampler:
-            batch_indices = batch
-            break
-
-        if isinstance(train_loader.dataset, torch.utils.data.Subset):
-            file_paths = train_loader.dataset.dataset.get_file_paths(batch_indices)
-        else:
-            file_paths = train_loader.dataset.get_file_paths(batch_indices)
-
-        file_name = os.path.basename(file_paths[0])
-        print(f"[REFERENCE] Origin of the ref: {file_name}")
-
-        return (None, None, pitch, pitchf, sid, config.train.seed, spec)
 
     if use_custom_ref:
         print("[REFERENCE] Using custom reference input from 'logs\\reference\\'")
@@ -994,7 +826,7 @@ def run(
         config (object): Configuration object containing training parameters.
         device (torch.device): The device to use for training (CPU or GPU).
     """
-    global global_step, warmup_completed, optimizer_choice_g, optimizer_choice_d, from_scratch, swap_start_step, swap_completed
+    global global_step, warmup_completed, optimizer_choice_g, optimizer_choice_d, from_scratch
 
     stopper = EarlyStopSignalHandler()
 
@@ -1034,17 +866,11 @@ def run(
 
     # Spectral loss init
     fn_spectral_loss2 = None
-    fn_spectral_loss_ms = None
 
     if spectral_loss == "L1 Mel Loss":
         fn_spectral_loss = torch.nn.L1Loss()
-        if swap_l1_to_ms:
-            fn_spectral_loss_ms = MultiScaleMelSpectrogramLoss(sample_rate=sample_rate)
     elif spectral_loss == "Multi-Scale Mel Loss":
         fn_spectral_loss = MultiScaleMelSpectrogramLoss(sample_rate=sample_rate)
-    elif spectral_loss == "Hybrid L1":
-        fn_spectral_loss = torch.nn.L1Loss()
-        fn_spectral_loss2 = MultiScaleSTFTLoss()
     else:
         print("ERROR: Chosen spectral loss is undefined. Exiting.")
         sys.exit(1)
@@ -1073,12 +899,6 @@ def run(
 
     if warmup_active() and global_step >= effective_warmup_steps(train_loader):
         warmup_completed = True
-
-    # Loss swap: kick in from the moment this run resumes
-    if swap_l1_to_ms:
-        swap_start_step = global_step
-        swap_completed = False
-        print(f"    ██████  LOSS SWAP: L1 mel -> Multi-Scale mel over {swap_duration_steps} steps (starting step {swap_start_step})")
 
     # Tensorboard handling
     if rank == 0:
@@ -1161,7 +981,6 @@ def run(
             gradscaler_g,
             gradscaler_d,
             fn_spectral_loss2,
-            fn_spectral_loss_ms,
             hann_window,
             stopper=stopper,
             extra_d_loader=extra_d_loader,
@@ -1170,11 +989,11 @@ def run(
             break
 
         if use_lr_scheduler_g and (not warmup_active() or warmup_completed):
-            if lr_scheduler_g in ["exp decay epoch", "cosine annealing epoch"]:
+            if lr_scheduler_g in ["exp decay epoch"]:
                 scheduler_g.step()
 
         if use_lr_scheduler_d and (not warmup_active() or warmup_completed):
-            if lr_scheduler_d in ["exp decay epoch", "cosine annealing epoch"]:
+            if lr_scheduler_d in ["exp decay epoch"]:
                 scheduler_d.step()
 
 
@@ -1238,7 +1057,6 @@ def training_loop(
     gradscaler_g,
     gradscaler_d,
     fn_spectral_loss2=None,
-    fn_spectral_loss_ms=None,
     hann_window=None,
     stopper=None,
     extra_d_loader=None
@@ -1267,7 +1085,7 @@ def training_loop(
         gradscaler_d: gradscaler for fp16 - Used for Discriminator
         hann_window: hann window used for RingFormer
     """
-    global global_step, warmup_completed, use_lr_scheduler_g, lr_scheduler_g, use_lr_scheduler_d, lr_scheduler_d, use_warmup, use_best_step, swap_completed
+    global global_step, warmup_completed, use_lr_scheduler_g, lr_scheduler_g, use_lr_scheduler_d, lr_scheduler_d, use_warmup, use_best_step
 
     net_g, net_d = nets
     optim_g, optim_d = optims
@@ -1392,25 +1210,17 @@ def training_loop(
             if double_d_updates:
                 (phone_ex, phone_lengths_ex, pitch_ex, pitchf_ex, spec_ex, spec_lengths_ex, y_ex, y_lengths_ex, sid_ex) = info_extra
 
-
             # Generator extra forward pass:
             if double_d_updates:
                 with torch.no_grad(), autocast(device_type="cuda", enabled=use_amp, dtype=train_dtype):
-                    if train_voc_only:
-                        model_output_ex = net_g(spec_ex, spec_lengths_ex, sid_ex, None, None, pitchf_ex, pitch_ex)
-                    else:
-                        model_output_ex = net_g(spec_ex, spec_lengths_ex, sid_ex, phone_ex, phone_lengths_ex, pitchf_ex, pitch_ex)
-
+                    model_output_ex = net_g(spec_ex, spec_lengths_ex, sid_ex, phone_ex, phone_lengths_ex, pitchf_ex, pitch_ex)
                     y_hat_ex, ids_slice_ex, *_ = model_output_ex
-                y_ex_sliced = commons.slice_segments(y_ex, ids_slice_ex * config.data.hop_length, config.train.segment_size, dim=3)
 
+                y_ex_sliced = commons.slice_segments(y_ex, ids_slice_ex * config.data.hop_length, config.train.segment_size, dim=3)
 
             # Generator main forward pass:
             with autocast(device_type="cuda", enabled=use_amp, dtype=train_dtype):
-                if train_voc_only:
-                    model_output = net_g(spec, spec_lengths, sid, None, None, pitchf, pitch)
-                else:
-                    model_output = net_g(spec, spec_lengths, sid, phone, phone_lengths, pitchf, pitch)
+                model_output = net_g(spec, spec_lengths, sid, phone, phone_lengths, pitchf, pitch)
 
                 # Vocoder-dependent unpacking
                 if vocoder in ["RingFormer_v1", "RingFormer_v2"]:
@@ -1451,7 +1261,7 @@ def training_loop(
                     y_d_hat_r, y_d_hat_g, _, _ = net_d(y_d_real, y_d_fake)
 
                 with autocast(device_type="cuda", enabled=False):
-                    loss_disc, loss_disc_real, loss_disc_fake = discriminator_loss(y_d_hat_r, y_d_hat_g)
+                    loss_disc, loss_disc_real, loss_disc_fake = discriminator_loss(y_d_hat_r, y_d_hat_g, use_hinge_adv_loss=use_hinge_adv_loss)
 
                 optim_d.zero_grad(set_to_none=True)
                 if train_dtype == torch.float16:
@@ -1484,6 +1294,8 @@ def training_loop(
             # Run discriminator on generated output
             with autocast(device_type="cuda", enabled=use_amp, dtype=train_dtype):
                 _, y_d_hat_g, fmap_r, fmap_g = net_d(y, y_hat)
+                # Detach real fmaps: real audio has no path through G, so its graph only wastes memory
+                fmap_r = [[t.detach() for t in dr] for dr in fmap_r]
 
 
             # Compute generator losses:
@@ -1491,37 +1303,17 @@ def training_loop(
 
                 # Spectral loss
                 if spectral_loss == "L1 Mel Loss":
-                    y_mel = wave_to_mel(config, y, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
-                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
-                    if swap_l1_to_ms and fn_spectral_loss_ms is not None:
-                        # Loss swap: L1 mel fades out, Multi-Scale mel fades in over swap_duration_steps
-                        swap_progress = min(1.0, max(0.0, (global_step - swap_start_step) / max(1, swap_duration_steps)))
-                        swap_alpha = 0.5 * (1.0 - math.cos(math.pi * swap_progress))  # smooth 0->1 ramp
-                        loss_l1_mel = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel
-                        loss_ms_mel = fn_spectral_loss_ms(y, y_hat) * config.train.c_mel / 3.0
-                        loss_spectral = (1.0 - swap_alpha) * loss_l1_mel + swap_alpha * loss_ms_mel
-                        if swap_progress >= 1.0 and not swap_completed:
-                            swap_completed = True
-                            print(f"    ██████  LOSS SWAP complete at step {global_step} - now using Multi-Scale mel loss")
-                    else:
-                        loss_spectral = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel
+                    y_mel = wave_to_mel(config, y, half=train_dtype)
+                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype)
+                    loss_spectral = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel
                 elif spectral_loss == "Multi-Scale Mel Loss":
                     loss_spectral = fn_spectral_loss(y, y_hat) * config.train.c_mel / 3.0 # * 15
-                elif spectral_loss == "Hybrid L1":
-                    # L1 Mel
-                    y_mel = wave_to_mel(config, y, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
-                    y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None)
-                    loss_l1_mel = fn_spectral_loss(y_mel, y_hat_mel) * config.train.c_mel # * 45
-                    # MS-STFT
-                    loss_ms_stft = fn_spectral_loss2(y_hat.float(), y.float()) * 1.0
-                    # Loss
-                    loss_spectral = loss_l1_mel + loss_ms_stft
 
                 # Feature Matching loss
                 loss_fm = feature_loss(fmap_r, fmap_g) * 2.0
 
                 # Generator loss
-                loss_adv = generator_loss(y_d_hat_g)
+                loss_adv = generator_loss(y_d_hat_g, use_hinge_adv_loss=use_hinge_adv_loss)
 
                 # Kl annealing handler
                 if use_kl_annealing:
@@ -1530,12 +1322,12 @@ def training_loop(
                 else:
                     kl_beta = 1.0
 
+                # KL warmup: linear ramp from 0 → 1.0 over kl_warmup_steps
+                if kl_warmup_steps > 0:
+                    kl_beta *= min(global_step / kl_warmup_steps, 1.0)
+
                 # KL ( Kullback–Leibler divergence ) loss
-                if train_voc_only:
-                    # Vocoder-only: no VAE frontend, no KL.
-                    loss_kl = torch.zeros((), device=y.device)
-                else:
-                    loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
+                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
 
                     # KL diagnostic: per-dim std (raw, without the non-negativity clamp)
                     with torch.no_grad():
@@ -1590,12 +1382,12 @@ def training_loop(
 
             # Per step exp lr decay for generator
             if not skip_lr_sched_g: # We skip lr scheduler step if there were nans / infs due to gradscaler's scaling.
-                if use_lr_scheduler_g and (not warmup_active() or warmup_completed) and lr_scheduler_g == "exp decay step":
+                if use_lr_scheduler_g and (not warmup_active() or warmup_completed) and lr_scheduler_g in ["exp decay step", "cosine annealing step"]:
                     scheduler_g.step()
 
             # Per step exp lr decay for discriminator
             if not skip_lr_sched_d:
-                if use_lr_scheduler_d and (not warmup_active() or warmup_completed) and lr_scheduler_d == "exp decay step":
+                if use_lr_scheduler_d and (not warmup_active() or warmup_completed) and lr_scheduler_d in ["exp decay step", "cosine annealing step"]:
                     scheduler_d.step()
 
 
@@ -1666,7 +1458,6 @@ def training_loop(
                 if len(kl_std_cache) > 0:
                     diag_scalar = sum(kl_std_cache) / len(kl_std_cache)
                     summarize(writer=writer, global_step=global_step, scalars={"diag/kl_std": diag_scalar})
-                    writer.add_histogram("diag/kl_per_dim_hist", last_kl_per_dim.cpu(), global_step)
                 flush_writer(writer, rank)
 
             if from_scratch and pretrain_preview and rank == 0 and global_step % pretrain_preview_interval == 0:
@@ -1708,18 +1499,14 @@ def training_loop(
     # Logging and checkpointing
     if rank == 0:
         # Used for tensorboard chart - all/mel
-        if train_voc_only:
-            # The dataloader's spec slot already holds the 192-bin mel spectrogram.
-            mel = spec
-        else:
-            mel = spec_to_mel_torch(
-                spec,
-                config.data.filter_length,
-                config.data.n_mel_channels,
-                config.data.sample_rate,
-                config.data.mel_fmin,
-                config.data.mel_fmax,
-            )
+        mel = spec_to_mel_torch(
+            spec,
+            config.data.filter_length,
+            config.data.n_mel_channels,
+            config.data.sample_rate,
+            config.data.mel_fmin,
+            config.data.mel_fmax,
+        )
 
         # For fp16 we need to .half() the mel spec
         if train_dtype == torch.float16:
@@ -1727,7 +1514,7 @@ def training_loop(
 
         # Used for tensorboard mel charts
         y_mel = commons.slice_segments(mel, ids_slice, config.train.segment_size // config.data.hop_length, dim=3) # slice/mel_org
-        y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype, num_mels=config.model.inter_channels if train_voc_only else None) # slice/mel_gen
+        y_hat_mel = wave_to_mel(config, y_hat, half=train_dtype) # slice/mel_gen
 
         # Learning rate retrieval for avg-epoch variation:
         lr_d = optim_d.param_groups[0]["lr"]

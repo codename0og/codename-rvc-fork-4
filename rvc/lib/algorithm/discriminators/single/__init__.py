@@ -7,3 +7,4 @@ from .univhd_discriminator import UniversalHarmonicDiscriminator
 from .combd_discriminator import CoMBD
 from .sbd_discriminator import DiscriminatorSBD
 from .gld_discriminator import GammatoneLoudnessDiscriminator
+from .env_discriminator import MultiEnvelopeDiscriminator

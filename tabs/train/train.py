@@ -317,7 +317,7 @@ def train_tab():
                 )
                 architecture = gr.Radio(
                     label="Architecture",
-                    info="Choose the model architecture:\n- **RVC (V2):ㅤDefault/OG-Architecture - Compatible with all clients.**\n- **Fork:ㅤRefineGAN, RingFormer, APEX-GAN** - Only for this Fork. \n ( RingFormer / APEX-GAN require Ampere GPU or newer. )",
+                    info="Choose the model architecture:\n- **RVC (V2):ㅤDefault/OG-Architecture - Compatible with all clients.**\n- **Fork:ㅤRefineGAN, RingFormer, APEX-GAN, Wavehax** - Only for this Fork. \n ( RingFormer / APEX-GAN / Wavehax require Ampere GPU or newer. )",
                     choices=architecture_choices,
                     value="RVC",
                     interactive=True,
@@ -792,7 +792,7 @@ def train_tab():
                     lr_scheduler_g = gr.Radio(
                         label="LR scheduler (G)",
                         info=LR_SCHEDULER_INFO,
-                        choices=["exp decay step", "exp decay epoch", "cosine annealing", "none"],
+                        choices=["exp decay step", "exp decay epoch", "cosine annealing step", "none"],
                         value="exp decay epoch",
                         interactive=True,
                         key='lr_scheduler_g'
@@ -800,7 +800,7 @@ def train_tab():
                     lr_scheduler_d = gr.Radio(
                         label="LR scheduler (D)",
                         info="",
-                        choices=["exp decay step", "exp decay epoch", "cosine annealing", "none"],
+                        choices=["exp decay step", "exp decay epoch", "cosine annealing step", "none"],
                         value="exp decay epoch",
                         interactive=True,
                         key='lr_scheduler_d'
@@ -1143,7 +1143,7 @@ def train_tab():
                 if architecture == "Fork":
                     fork_vocoders = ["RefineGAN"]
                     if has_ampere:
-                        fork_vocoders += ["RingFormer_v1", "RingFormer_v2", "APEX-GAN"]
+                        fork_vocoders += ["RingFormer_v1", "RingFormer_v2", "APEX-GAN", "Wavehax"]
                     default_vocoder = "RefineGAN" if not has_ampere else "APEX-GAN"
                     default_vocoder_arch = "refine" if not has_ampere else "apex_gan"
                     return (
@@ -1211,6 +1211,16 @@ def train_tab():
                     )
                 elif architecture == "Fork" and vocoder == "APEX-GAN":
                     vocoder_arch_value = "apex_gan"
+                    return (
+                        {
+                            "choices": ["24000", "32000", "40000", "48000"],
+                            "__type__": "update",
+                            "value": "48000",
+                        },
+                        vocoder_arch_value,
+                    )
+                elif architecture == "Fork" and vocoder == "Wavehax":
+                    vocoder_arch_value = "wavehax"
                     return (
                         {
                             "choices": ["24000", "32000", "40000", "48000"],

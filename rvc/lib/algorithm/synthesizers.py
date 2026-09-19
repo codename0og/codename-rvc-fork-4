@@ -19,34 +19,41 @@ debug_shapes = False
 class Synthesizer(torch.nn.Module):
     def __init__(
         self,
+        # Core
         spec_channels: int,
         segment_size: int,
         inter_channels: int,
         hidden_channels: int,
-        filter_channels: int,
-        n_heads: int,
-        n_layers: int,
-        kernel_size: int,
-        p_dropout: float,
-        resblock: str,
-        resblock_kernel_sizes: list,
-        resblock_dilation_sizes: list,
-        upsample_rates: list,
-        upsample_initial_channel: int,
-        upsample_kernel_sizes: list,
-        spk_embed_dim: int,
+        text_enc_filter_channels: int,
+        text_enc_hidden_dim: int,
+        text_enc_n_heads: int,
+        text_enc_n_layers: int,
+        text_enc_kernel_size: int,
+        text_enc_p_dropout: float,
         gin_channels: int,
+        spk_embed_dim: int,
         sr: int,
         use_f0: bool,
-        text_enc_hidden_dim: int = 768,
         vocoder: str = "HiFi-GAN",
-        checkpointing: bool = False,
-        # Other
-        use_2_sample_kl: bool = False,
-        train_voc_only: bool = False,
+        # HiFi-GAN-like vocoders ( Use Resblock )
+        resblock_kernel_sizes: Optional[list] = None,
+        resblock_dilation_sizes: Optional[list] = None,
+        upsample_rates: Optional[list] = None,
+        upsample_initial_channel: Optional[int] = None,
+        upsample_kernel_sizes: Optional[list] = None,
+        # Wavehax ( Uses ConvNeXt )
+        convnext_channels: Optional[int] = None,
+        convnext_expansion: Optional[int] = None,
+        convnext_kernel_size: Optional[list] = None,
+        convnext_num_blocks: Optional[int] = None,
+        n_fft: Optional[int] = None,
+        framewise_norm: Optional[bool] = None,
         # RingFormer
-        gen_istft_n_fft: int = 32,
-        gen_istft_hop_size: int = 4,
+        gen_istft_n_fft: Optional[int] = None,
+        gen_istft_hop_size: Optional[int] = None,
+        # Runtime / Other
+        use_2_sample_kl: bool = False,
+        checkpointing: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -55,8 +62,6 @@ class Synthesizer(torch.nn.Module):
         self.vocoder = vocoder
         self.sr = sr
         self.use_2_sample_kl = use_2_sample_kl
-        self.train_voc_only = train_voc_only
-
 
         # ------   [ Decoder / Vocoder ] Reconstructs audio from latents (z)   ------------------------------------------------------
         vocoder_map = {
@@ -64,30 +69,39 @@ class Synthesizer(torch.nn.Module):
             "RingFormer_v1": generators.RingFormerGenerator,
             "RingFormer_v2": generators.RingFormerGenerator,
             "APEX-GAN": generators.APEX_GAN_Generator,
+            "Wavehax": generators.WavehaxGenerator,
             "HiFi-GAN": generators.HiFiGANNSFGenerator if use_f0 else generators.HiFiGANGenerator
         }
 
-        dec_kwargs = {
-            "resblock_kernel_sizes": resblock_kernel_sizes,
-            "resblock_dilation_sizes": resblock_dilation_sizes,
-            "upsample_rates": upsample_rates,
-            "upsample_initial_channel": upsample_initial_channel,
-            "upsample_kernel_sizes": upsample_kernel_sizes,
-            "gin_channels": gin_channels,
-            "sr": sr,
-            "checkpointing": checkpointing,
-        }
+        if vocoder == "Wavehax":
+            dec_kwargs = {
+                "in_channels": inter_channels,
+                "channels": convnext_channels,        # 32
+                "mult_channels": convnext_expansion,  # 2
+                "kernel_size": convnext_kernel_size,  # [15, 7]
+                "num_blocks": convnext_num_blocks,    # 8
+                "n_fft": n_fft,                       # i.e. 32khz = 640, 48khz = 960
+                "hop_length": sr // 100,              # i.e. 32khz = 320, 48khz = 480
+                "sr": sr,
+                "framewise_norm": framewise_norm,
+                "gin_channels": gin_channels, # 192
+            }
+        else: # HiFi-GAN, APEX-GAN and RingFormer
+            dec_kwargs = {
+                ("num_mels" if vocoder == "RefineGAN" else "initial_channel"): inter_channels,
+                "resblock_kernel_sizes": resblock_kernel_sizes,
+                "resblock_dilation_sizes": resblock_dilation_sizes,
+                "upsample_rates": upsample_rates,
+                "upsample_initial_channel": upsample_initial_channel,
+                "upsample_kernel_sizes": upsample_kernel_sizes,
+                "gin_channels": gin_channels,
+                "sr": sr,
+                "checkpointing": checkpointing,
+            }
 
-        # RingFormer needs inverse stft params
+        # RingFormer needs additional istft params
         if vocoder in ["RingFormer_v1", "RingFormer_v2"]:
             dec_kwargs.update({"gen_istft_n_fft": gen_istft_n_fft, "gen_istft_hop_size": gen_istft_hop_size})
-
-        # RefineGan specific
-        if vocoder == "RefineGAN":
-            dec_kwargs.update({"num_mels": inter_channels})
-        else:
-            dec_kwargs.update({"initial_channel": inter_channels})
-
 
         GeneratorClass = vocoder_map.get(vocoder, generators.HiFiGANNSFGenerator)
         self.dec = GeneratorClass(**dec_kwargs)
@@ -102,11 +116,11 @@ class Synthesizer(torch.nn.Module):
         self.enc_p = TextEncoder(
             out_channels=inter_channels,
             hidden_channels=hidden_channels,
-            filter_channels=filter_channels,
-            n_heads=n_heads,
-            n_layers=n_layers,
-            kernel_size=kernel_size,
-            p_dropout=p_dropout,
+            filter_channels=text_enc_filter_channels,
+            n_heads=text_enc_n_heads,
+            n_layers=text_enc_n_layers,
+            kernel_size=text_enc_kernel_size,
+            p_dropout=text_enc_p_dropout,
             embedding_dim=text_enc_hidden_dim,
             f0=use_f0,
         )
@@ -169,37 +183,15 @@ class Synthesizer(torch.nn.Module):
         Forward pass of the model.
 
         Args:
-            spec (torch.Tensor): Target spectrogram ( linear-mag spec, or 192-bin mel when train_voc_only ).
+            spec (torch.Tensor): Target linear-mag spectrogram.
             spec_lengths (torch.Tensor): Lengths of the target spectrograms.
             ds (torch.Tensor): Speaker embedding.
-            phone (torch.Tensor, optional): Contentvec features. Unused when train_voc_only is enabled.
+            phone (torch.Tensor, optional): Contentvec features.
             phone_lengths (torch.Tensor, optional): Lengths of the contentvec features.
             pitchf (torch.Tensor, optional): Fine-grained pitch sequence.
             pitch (torch.Tensor, optional): Quantized pitch sequence.
         """
         g = self.emb_g(ds).unsqueeze(-1)
-
-        # Vocoder-only path
-        if self.train_voc_only:
-            spec_slice, ids_slice = rand_slice_segments(spec, spec_lengths, self.segment_size)
-
-            if self.use_f0:
-                pitchf_slice = slice_segments(pitchf, ids_slice, self.segment_size, 2)
-
-            if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
-                o, mag, phase = self.dec(spec_slice, pitchf_slice, g=g)
-                return o, ids_slice, None, None, (None, None, None, None, None, None, None), (mag, phase)
-            elif self.vocoder == "APEX-GAN":
-                o = self.dec(spec_slice, pitchf_slice, g=g)
-            elif self.vocoder == "RefineGAN":
-                o = self.dec(spec_slice, pitchf_slice, g=g)
-            else: # For HiFi-Gan
-                if self.use_f0:
-                    o = self.dec(spec_slice, pitchf_slice, g=g)
-                else:
-                    o = self.dec(spec_slice, g=g)
-
-            return o, ids_slice, None, None, (None, None, None, None, None, None, None)
 
         # Full RVC / VAE-GAN path
         m_p, logs_p, x_mask = self.enc_p(phone=phone, pitch=pitch, lengths=phone_lengths)
@@ -207,6 +199,7 @@ class Synthesizer(torch.nn.Module):
         if spec is not None:
             # Posterior
             z, m_q, logs_q, spec_mask = self.enc_q(spec, spec_lengths, g=g)
+
             # Flow
             z_p = self.flow(z, spec_mask, g=g)
 
@@ -227,6 +220,9 @@ class Synthesizer(torch.nn.Module):
                 o, spec, phase = self.dec(z_slice, pitchf_slice, g=g)
                 return o, ids_slice, x_mask, spec_mask, (z, z_p, z_p2, m_p, logs_p, m_q, logs_q), (spec, phase)
             elif self.vocoder == "APEX-GAN":
+                o = self.dec(z_slice, pitchf_slice, g=g)
+                return o, ids_slice, x_mask, spec_mask, (z, z_p, z_p2, m_p, logs_p, m_q, logs_q)
+            elif self.vocoder == "Wavehax":
                 o = self.dec(z_slice, pitchf_slice, g=g)
                 return o, ids_slice, x_mask, spec_mask, (z, z_p, z_p2, m_p, logs_p, m_q, logs_q)
             elif self.vocoder == "RefineGAN":
@@ -252,20 +248,17 @@ class Synthesizer(torch.nn.Module):
         nsff0: Optional[torch.Tensor] = None,
         sid: torch.Tensor = None,
         seed: int = 0,
-        spec: Optional[torch.Tensor] = None,
     ):
         """
         Inference of the model.
 
         Args:
-            phone (torch.Tensor): Contentvec features. Unused when train_voc_only is enabled.
+            phone (torch.Tensor): Contentvec features.
             phone_lengths (torch.Tensor): Lengths of the contentvec features.
             pitch (torch.Tensor, optional): Pitch sequence.
             nsff0 (torch.Tensor, optional): Fine-grained pitch sequence.
             sid (torch.Tensor): Speaker embedding.
             seed (int, optional): Seed for randomization of noise.
-            spec (torch.Tensor, optional): Precomputed 192-bin mel spectrogram ( required when train_voc_only ).
-
         """
 
         # Seed handler
@@ -275,19 +268,6 @@ class Synthesizer(torch.nn.Module):
 
         # Embedding
         g = self.emb_g(sid).unsqueeze(-1)
-
-        if self.train_voc_only:
-            # Vocoder-only path: spec already holds the 192-bin mel, feed it straight to the decoder.
-            if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
-                o, _, _ = self.dec(spec, nsff0, g)
-            elif self.vocoder == "APEX-GAN":
-                o = (self.dec(spec, nsff0, g) if self.use_f0 else self.dec(spec, g=g))
-            elif self.vocoder == "RefineGAN":
-                o = (self.dec(spec, nsff0, g) if self.use_f0 else self.dec(spec, g=g))
-            else: # HiFi-GAN
-                o = (self.dec(spec, nsff0, g) if self.use_f0 else self.dec(spec, g=g))
-
-            return o, None, (None, None, None, None)
 
         # TextEncoder
         m_p, logs_p, x_mask = self.enc_p(phone=phone, pitch=pitch, lengths=phone_lengths)
@@ -300,6 +280,8 @@ class Synthesizer(torch.nn.Module):
         if self.vocoder in ["RingFormer_v1", "RingFormer_v2"]:
             o, _, _ = self.dec(z * x_mask, nsff0, g)
         elif self.vocoder == "APEX-GAN":
+            o = (self.dec(z * x_mask, nsff0, g) if self.use_f0 else self.dec(z * x_mask, g=g))
+        elif self.vocoder == "Wavehax":
             o = (self.dec(z * x_mask, nsff0, g) if self.use_f0 else self.dec(z * x_mask, g=g))
         elif self.vocoder == "RefineGAN":
             o = (self.dec(z * x_mask, nsff0, g) if self.use_f0 else self.dec(z * x_mask, g=g))

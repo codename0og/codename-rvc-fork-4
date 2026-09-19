@@ -163,7 +163,7 @@ class MultiScaleDilatedConv(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """[B, in_ch, F, T] -> [B, out_ch, ceil(F/2), T]"""
         for conv in self.dilated_convs:
-            x = conv(x)
+            x = F.leaky_relu(conv(x), self.lrelu_slope)
         return self.final_conv(F.leaky_relu(x, self.lrelu_slope))
 
 

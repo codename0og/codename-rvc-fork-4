@@ -94,9 +94,10 @@ class DWT_1D(nn.Module):
 
 
 class DiscriminatorR(nn.Module):
-    def __init__(self, cfg: AttrDict, resolution: List[List[int]]):
+    def __init__(self, cfg: AttrDict, resolution: List[List[int]], hinge_disc_mode: bool = False):
         super().__init__()
         self.cfg = cfg
+        self.hinge_disc_mode = hinge_disc_mode
 
         self.resolution = resolution
         assert len(self.resolution) == 3, f"MRD layer requires list with len=3, got {self.resolution}"
@@ -180,14 +181,15 @@ class DiscriminatorR(nn.Module):
             x = F.leaky_relu(x, self.lrelu_slope, inplace=True)
             fmap.append(x)
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
 
         return x, fmap
 
 
 class MultiResolutionDiscriminator(nn.Module):
-    def __init__(self, **kwargs):
+    def __init__(self, hinge_disc_mode: bool = False, **kwargs):
         super().__init__()
         self.cfg = kwargs
         self.resolutions = self.cfg["resolutions"]
@@ -198,7 +200,8 @@ class MultiResolutionDiscriminator(nn.Module):
         self.discriminators = nn.ModuleList([
             DiscriminatorR(
                 self.cfg,
-                resolution
+                resolution,
+                hinge_disc_mode=hinge_disc_mode,
             ) for resolution in self.resolutions
         ])
 
@@ -225,9 +228,10 @@ class MultiResolutionDiscriminator(nn.Module):
 
 
 class DiscriminatorP(torch.nn.Module):
-    def __init__(self, period, kernel_size=5, stride=3):
+    def __init__(self, period, kernel_size=5, stride=3, hinge_disc_mode: bool = False):
         super(DiscriminatorP, self).__init__()
         self.period = period
+        self.hinge_disc_mode = hinge_disc_mode
         self.dwt1d = DWT_1D()
         self.dwt_conv1 = weight_norm(Conv1d(2, 1, 1))
         self.dwt_proj1 = weight_norm(Conv2d(1, 32, (kernel_size, 1), (stride, 1), padding=(get_padding(5, 1), 0)))
@@ -316,21 +320,22 @@ class DiscriminatorP(torch.nn.Module):
                 x = x
             i = i + 1
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
 
         return x, fmap
 
 
 class ResWiseMultiPeriodDiscriminator(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, hinge_disc_mode: bool = False):
         super(ResWiseMultiPeriodDiscriminator, self).__init__()
         self.discriminators = nn.ModuleList([
-            DiscriminatorP(2),
-            DiscriminatorP(3),
-            DiscriminatorP(5),
-            DiscriminatorP(7),
-            DiscriminatorP(11),
+            DiscriminatorP(2, hinge_disc_mode=hinge_disc_mode),
+            DiscriminatorP(3, hinge_disc_mode=hinge_disc_mode),
+            DiscriminatorP(5, hinge_disc_mode=hinge_disc_mode),
+            DiscriminatorP(7, hinge_disc_mode=hinge_disc_mode),
+            DiscriminatorP(11, hinge_disc_mode=hinge_disc_mode),
         ])
     def forward(self, y, y_hat):
         y_d_rs = []
@@ -349,8 +354,9 @@ class ResWiseMultiPeriodDiscriminator(torch.nn.Module):
 
 
 class DiscriminatorS(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, hinge_disc_mode: bool = False):
         super(DiscriminatorS, self).__init__()
+        self.hinge_disc_mode = hinge_disc_mode
         self.dwt1d = DWT_1D()
         self.dwt_conv1 = weight_norm(Conv1d(2, 128, 15, 1, padding=7))
         self.dwt_conv2 = weight_norm(Conv1d(4, 128, 41, 2, padding=20))
@@ -388,17 +394,18 @@ class DiscriminatorS(torch.nn.Module):
                 x = torch.cat([x, x_d2], dim=2)
             i = i + 1
         x = self.conv_post(x)
-        fmap.append(x)
+        if not self.hinge_disc_mode:
+            fmap.append(x)
         x = torch.flatten(x, 1, -1)
 
         return x, fmap
 
 
 class ResWiseMultiScaleDiscriminator(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, hinge_disc_mode: bool = False):
         super(ResWiseMultiScaleDiscriminator, self).__init__()
         self.discriminators = nn.ModuleList([
-            DiscriminatorS(),
+            DiscriminatorS(hinge_disc_mode=hinge_disc_mode),
         ])
 
     def forward(self, y, y_hat):
@@ -422,12 +429,12 @@ class HolisticMultiDomainDiscriminator(nn.Module):
     """
     Holistic discriminator framework
     """
-    def __init__(self, **multi_resolution_cfg):
+    def __init__(self, hinge_disc_mode: bool = False, **multi_resolution_cfg):
         super(HolisticMultiDomainDiscriminator, self).__init__()
 
-        self.multi_resolution_disc = MultiResolutionDiscriminator(**multi_resolution_cfg)
-        self.period_disc = ResWiseMultiPeriodDiscriminator()
-        self.scale_disc = ResWiseMultiScaleDiscriminator()
+        self.multi_resolution_disc = MultiResolutionDiscriminator(hinge_disc_mode=hinge_disc_mode, **multi_resolution_cfg)
+        self.period_disc = ResWiseMultiPeriodDiscriminator(hinge_disc_mode=hinge_disc_mode)
+        self.scale_disc = ResWiseMultiScaleDiscriminator(hinge_disc_mode=hinge_disc_mode)
 
         self.discriminators = nn.ModuleList([self.multi_resolution_disc, self.period_disc, self.scale_disc])
 

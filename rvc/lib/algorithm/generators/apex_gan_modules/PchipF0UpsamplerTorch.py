@@ -1,5 +1,6 @@
 import numpy as np
 import torch
+from functools import lru_cache
 from typing import Tuple
 
 
@@ -259,3 +260,14 @@ class PchipF0UpsamplerTorch(torch.nn.Module):
             out[b, 0] = up_y32
 
         return out
+
+
+@lru_cache(maxsize=None)
+def _pchip_upsampler(scale_factor: int, device_str: str) -> PchipF0UpsamplerTorch:
+    """Build a PchipF0UpsamplerTorch for the given scale factor on the given device."""
+    return PchipF0UpsamplerTorch(scale_factor=scale_factor).to(device_str)
+
+
+def get_pchip_upsampler(scale_factor: int, device) -> PchipF0UpsamplerTorch:
+    """Return a cached, stateless PchipF0UpsamplerTorch (one per scale/device)."""
+    return _pchip_upsampler(int(scale_factor), str(device))

@@ -17,7 +17,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         hparams: Hyperparameters.
     """
 
-    def __init__(self, hparams, voc_only=False, n_mel_bins=192):
+    def __init__(self, hparams):
         self.audiopaths_and_text = load_filepaths_and_text(hparams.training_files)
         self.max_wav_value = hparams.max_wav_value
         self.sample_rate = hparams.sample_rate
@@ -27,8 +27,6 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         self.sample_rate = hparams.sample_rate
         self.min_text_len = getattr(hparams, "min_text_len", 1)
         self.max_text_len = getattr(hparams, "max_text_len", 5000)
-        self.voc_only = voc_only
-        self.n_mel_bins = n_mel_bins
         self.mel_fmin = hparams.mel_fmin
         self.mel_fmax = hparams.mel_fmax
         self._filter()
@@ -81,15 +79,12 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             # After getting spec, wav, phone, pitch, pitchf
             print(f" Data_Utils [DEBUG] file: {file}")
             print(f"        spec.shape  = {spec.shape}")  # (n_mels, T)
-            if self.voc_only:
-                print(f"        phone.shape = SKIPPED (vocoder-only)")
-            else:
-                print(f"        phone.shape = {phone.shape}") # (T, dim)
+            print(f"        phone.shape = {phone.shape}") # (T, dim)
             print(f"        pitch.shape = {pitch.shape}")
             print(f"        pitchf.shape= {pitchf.shape}")
 
 
-        len_phone = len(pitch) if self.voc_only else phone.size()[0]
+        len_phone = phone.size()[0]
         len_spec = spec.size()[-1]
         if len_phone != len_spec:
             if debug_shapes:
@@ -101,8 +96,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             spec = spec[:, :len_min]
             wav = wav[:, :len_wav]
 
-            if not self.voc_only:
-                phone = phone[:len_min, :]
+            phone = phone[:len_min, :]
             pitch = pitch[:len_min]
             pitchf = pitchf[:len_min]
 
@@ -117,16 +111,6 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             pitch (str): Path to pitch label file.
             pitchf (str): Path to pitchf label file.
         """
-        if self.voc_only:
-            pitch = np.load(pitch)
-            pitchf = np.load(pitchf)
-            n_num = min(pitch.shape[0], 900)
-            pitch = pitch[:n_num]
-            pitchf = pitchf[:n_num]
-            pitch = torch.LongTensor(pitch)
-            pitchf = torch.FloatTensor(pitchf)
-            return None, pitch, pitchf
-
         phone = np.load(phone)
         phone = np.repeat(phone, 2, axis=0)
         if debug_shapes:
@@ -152,69 +136,22 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         """
         audio, sample_rate = load_wav_to_torch(filename)
         if sample_rate != self.sample_rate:
-            raise ValueError(
-                f"{sample_rate} SR doesn't match target {self.sample_rate} SR"
-            )
+            raise ValueError(f"{sample_rate} SR doesn't match target {self.sample_rate} SR")
+
         audio_norm = audio
         audio_norm = audio_norm.unsqueeze(0)
-        if self.voc_only:
-            spec_filename = os.path.splitext(filename)[0] + ".mel.pt"
-            if os.path.exists(spec_filename):
-                try:
-                    spec = torch.load(spec_filename, weights_only=True)
-                except Exception as error:
-                    print(f"An error occurred getting mel from {spec_filename}: {error}")
-                    spec = mel_spectrogram_torch(
-                        audio_norm,
-                        self.filter_length,
-                        self.n_mel_bins,
-                        self.sample_rate,
-                        self.hop_length,
-                        self.win_length,
-                        self.mel_fmin,
-                        self.mel_fmax,
-                        center=False,
-                    )
-                    spec = torch.squeeze(spec, 0)
-                    torch.save(spec, spec_filename, _use_new_zipfile_serialization=False)
-            else:
-                spec = mel_spectrogram_torch(
-                    audio_norm,
-                    self.filter_length,
-                    self.n_mel_bins,
-                    self.sample_rate,
-                    self.hop_length,
-                    self.win_length,
-                    self.mel_fmin,
-                    self.mel_fmax,
-                    center=False,
-                )
-                spec = torch.squeeze(spec, 0)
-                torch.save(spec, spec_filename, _use_new_zipfile_serialization=False)
-            return spec, audio_norm
         spec_filename = os.path.splitext(filename)[0] + ".spec.pt"
+
         if os.path.exists(spec_filename):
             try:
                 spec = torch.load(spec_filename, weights_only=True)
             except Exception as error:
                 print(f"An error occurred getting spec from {spec_filename}: {error}")
-                spec = spectrogram_torch(
-                    audio_norm,
-                    self.filter_length,
-                    self.hop_length,
-                    self.win_length,
-                    center=False,
-                )
+                spec = spectrogram_torch(audio_norm, self.filter_length, self.hop_length, self.win_length, center=False)
                 spec = torch.squeeze(spec, 0)
                 torch.save(spec, spec_filename, _use_new_zipfile_serialization=False)
         else:
-            spec = spectrogram_torch(
-                audio_norm,
-                self.filter_length,
-                self.hop_length,
-                self.win_length,
-                center=False,
-            )
+            spec = spectrogram_torch(audio_norm, self.filter_length, self.hop_length, self.win_length, center=False)
             spec = torch.squeeze(spec, 0)
             torch.save(spec, spec_filename, _use_new_zipfile_serialization=False)
         return spec, audio_norm
@@ -255,9 +192,8 @@ class TextAudioCollateMultiNSFsid:
         return_ids (bool, optional): Whether to return sample IDs. Defaults to False.
     """
 
-    def __init__(self, return_ids=False, voc_only=False):
+    def __init__(self, return_ids=False):
         self.return_ids = return_ids
-        self.voc_only = voc_only
 
     def __call__(self, batch):
         """
@@ -279,17 +215,10 @@ class TextAudioCollateMultiNSFsid:
         spec_padded.zero_()
         wave_padded.zero_()
 
-        if self.voc_only:
-            max_phone_len = max([x[3].size(0) for x in batch])
-            phone_padded = torch.FloatTensor(len(batch), 0, 1)
-            phone_lengths = torch.zeros(len(batch), dtype=torch.long)
-        else:
-            max_phone_len = max([x[2].size(0) for x in batch])
-            phone_lengths = torch.LongTensor(len(batch))
-            phone_padded = torch.FloatTensor(
-                len(batch), max_phone_len, batch[0][2].shape[1]
-            )
-            phone_padded.zero_()
+        max_phone_len = max([x[2].size(0) for x in batch])
+        phone_lengths = torch.LongTensor(len(batch))
+        phone_padded = torch.FloatTensor(len(batch), max_phone_len, batch[0][2].shape[1])
+        phone_padded.zero_()
         pitch_padded = torch.LongTensor(len(batch), max_phone_len)
         pitchf_padded = torch.FloatTensor(len(batch), max_phone_len)
         pitch_padded.zero_()
@@ -307,10 +236,9 @@ class TextAudioCollateMultiNSFsid:
             wave_padded[i, :, : wave.size(1)] = wave
             wave_lengths[i] = wave.size(1)
 
-            if not self.voc_only:
-                phone = row[2]
-                phone_padded[i, : phone.size(0), :] = phone
-                phone_lengths[i] = phone.size(0)
+            phone = row[2]
+            phone_padded[i, : phone.size(0), :] = phone
+            phone_lengths[i] = phone.size(0)
 
             pitch = row[3]
             pitch_padded[i, : pitch.size(0)] = pitch
@@ -319,17 +247,7 @@ class TextAudioCollateMultiNSFsid:
 
             sid[i] = row[5]
 
-        return (
-            phone_padded,
-            phone_lengths,
-            pitch_padded,
-            pitchf_padded,
-            spec_padded,
-            spec_lengths,
-            wave_padded,
-            wave_lengths,
-            sid,
-        )
+        return (phone_padded, phone_lengths, pitch_padded, pitchf_padded, spec_padded, spec_lengths, wave_padded, wave_lengths, sid)
 
 
 class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):

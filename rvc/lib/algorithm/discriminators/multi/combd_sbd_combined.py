@@ -98,6 +98,7 @@ class CoMBD_SBD_Combined(nn.Module):
         sample_rate: int,
         segment_size_samples: int,
         use_spectral_norm: bool = False,
+        hinge_disc_mode: bool = False,
     ):
         super().__init__()
 
@@ -107,6 +108,8 @@ class CoMBD_SBD_Combined(nn.Module):
         self._pqmf_lv2 = PQMF(*_PQMF_LV2)
         self._pqmf_lv1 = PQMF(*_PQMF_LV1)
 
+        # NOTE: CoMBD/SBD already exclude logits from fmaps,
+        # so hinge_disc_mode is accepted for API parity but unused here.
         self.combd = CoMBD(use_spectral_norm=use_spectral_norm)
         self.sbd = SBD(segment_size_samples=segment_size_samples, use_spectral_norm=use_spectral_norm)
 
