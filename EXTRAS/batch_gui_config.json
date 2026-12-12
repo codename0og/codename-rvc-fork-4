@@ -1,0 +1,17 @@
+{
+  "env_python": "D:\\GITHUB\\codename-rvc-fork-4\\env\\python.exe",
+  "model": "D:\\GITHUB\\codename-rvc-fork-4\\logs\\Esdeath_Ultimate\\Esdeath_Ultimate.pth",
+  "index": "D:\\GITHUB\\codename-rvc-fork-4\\logs\\Esdeath_Ultimate\\Esdeath_Ultimate.index",
+  "index_rate": 0.302,
+  "workers": 1,
+  "sample_rate": "44100",
+  "input_folder": "C:\\Users\\Hatsu\\Desktop\\VPKEdit\\MODS\\Esdeath Voice Pack\\sound\\player\\survivor\\voice\\teengirl_dlc3",
+  "output_folder": "C:\\Users\\Hatsu\\Desktop\\VPKEdit\\MODS\\Esdeath Voice Pack\\sound\\player\\survivor\\voice\\teengirl_dlc3_CONVERTED",
+  "seed": 0,
+  "pitch": 0,
+  "f0_method": "rmvpe",
+  "export_format": "WAV",
+  "overwrite": true,
+  "chained": true,
+  "chain_count": 100
+}

@@ -308,7 +308,6 @@ def get_g_model(config, sample_rate, vocoder, use_checkpointing):
         use_f0 = True,
         vocoder = vocoder,
         use_2_sample_kl = use_2_sample_kl,
-        train_voc_only = train_voc_only,
         checkpointing = use_checkpointing,
     )
 
@@ -1329,16 +1328,16 @@ def training_loop(
                 # KL ( Kullback–Leibler divergence ) loss
                 loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask, z_p2) * config.train.c_kl
 
-                    # KL diagnostic: per-dim std (raw, without the non-negativity clamp)
-                    with torch.no_grad():
-                        if z_p2 is not None:
-                            raw_kl = (logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)
-                                      + logs_p - logs_q - 0.5 + 0.5 * ((z_p2 - m_p) ** 2) * torch.exp(-2 * logs_p)) * 0.5
-                        else:
-                            raw_kl = logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)
-                        raw_kl_per_dim = (raw_kl * z_mask).sum(dim=(0, 2)) / z_mask.sum(dim=(0, 2)).clamp(min=1)
-                        kl_std_cache.append(raw_kl_per_dim.std().item())
-                        last_kl_per_dim = raw_kl_per_dim.detach()
+                # KL diagnostic: per-dim std (raw, without the non-negativity clamp)
+                with torch.no_grad():
+                    if z_p2 is not None:
+                        raw_kl = (logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)
+                                  + logs_p - logs_q - 0.5 + 0.5 * ((z_p2 - m_p) ** 2) * torch.exp(-2 * logs_p)) * 0.5
+                    else:
+                        raw_kl = logs_p - logs_q - 0.5 + 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2 * logs_p)
+                    raw_kl_per_dim = (raw_kl * z_mask).sum(dim=(0, 2)) / z_mask.sum(dim=(0, 2)).clamp(min=1)
+                    kl_std_cache.append(raw_kl_per_dim.std().item())
+                    last_kl_per_dim = raw_kl_per_dim.detach()
 
 
                 # RingFormer related
