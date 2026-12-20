@@ -23,11 +23,22 @@ try:
     index_filename_added = f"{model_name}.index"
     index_filepath_added = os.path.join(exp_dir, index_filename_added)
 
-    if os.path.exists(index_filepath_added):
+    listdir_res = sorted(os.listdir(feature_dir))
+    feature_mtimes = [
+        os.path.getmtime(os.path.join(feature_dir, name))
+        for name in listdir_res
+        if name.endswith(".npy")
+    ]
+    index_is_current = os.path.exists(index_filepath_added) and (
+        not feature_mtimes
+        or os.path.getmtime(index_filepath_added) >= max(feature_mtimes)
+    )
+    if index_is_current:
         pass
     else:
+        if os.path.exists(index_filepath_added):
+            print("Existing index is older than extracted features; rebuilding it.")
         npys = []
-        listdir_res = sorted(os.listdir(feature_dir))
 
         for name in listdir_res:
             file_path = os.path.join(feature_dir, name)

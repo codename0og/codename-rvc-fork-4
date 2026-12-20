@@ -493,6 +493,7 @@ def run_extract_script(
     embedder_model: str,
     embedder_model_custom: str = None,
     include_mutes: int = 2,
+    use_tta2x: bool = False,
 ):
 
     model_path = os.path.join(logs_path, model_name)
@@ -513,6 +514,7 @@ def run_extract_script(
                 embedder_model,
                 embedder_model_custom,
                 include_mutes,
+                use_tta2x,
             ],
         ),
     ]
@@ -2009,6 +2011,13 @@ def parse_arguments():
         choices=range(0, 11),
         default=2,
     )
+    extract_parser.add_argument(
+        "--use_tta2x",
+        type=lambda x: bool(strtobool(x)),
+        choices=[True, False],
+        help="Use TTA2x content feature extraction (two half-hop shifted passes) instead of 50 fps features repeated 2x.",
+        default=False,
+    )
 
     # Parser for 'train' mode
     train_parser = subparsers.add_parser("train", help="Train an RVC model.")
@@ -2605,6 +2614,7 @@ def main():
                 embedder_model=args.embedder_model,
                 embedder_model_custom=args.embedder_model_custom,
                 include_mutes=args.include_mutes,
+                use_tta2x=args.use_tta2x,
             )
         elif args.mode == "train":
             run_train_script(

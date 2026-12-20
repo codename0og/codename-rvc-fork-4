@@ -29,6 +29,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         self.max_text_len = getattr(hparams, "max_text_len", 5000)
         self.mel_fmin = hparams.mel_fmin
         self.mel_fmax = hparams.mel_fmax
+        self.use_tta2x = bool(getattr(hparams, "use_tta2x", False))
         self._filter()
 
     def _filter(self):
@@ -112,9 +113,10 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             pitchf (str): Path to pitchf label file.
         """
         phone = np.load(phone)
-        phone = np.repeat(phone, 2, axis=0)
+        if not self.use_tta2x:
+            phone = np.repeat(phone, 2, axis=0)
         if debug_shapes:
-            print(f"[ Data_Utils [DEBUG]:get_labels] after scaling = {phone.shape}")  # AFTER repeat
+            print(f"[ Data_Utils [DEBUG]:get_labels] after scaling = {phone.shape}")  # AFTER repeat (unless TTA2x)
 
         pitch = np.load(pitch)
         pitchf = np.load(pitchf)

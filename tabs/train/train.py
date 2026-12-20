@@ -560,6 +560,15 @@ def train_tab():
                 key='f0_method'
             )
 
+            with gr.Column(scale=0.7):
+                use_tta2x = gr.Checkbox(
+                    label="Use TTA2x",
+                    info="Extract 100 fps content features via two half-hop shifted passes interleaved together instead of repeating 50 fps frames. Doubles extraction time and feature storage.",
+                    value=False,
+                    interactive=True,
+                    key='use_tta2x'
+                )
+
             embedder_model = gr.Radio(
                 label="Embedder Model",
                 info="Model used for learning speaker embedding and features extraction.",
@@ -625,6 +634,7 @@ def train_tab():
                 embedder_model,
                 embedder_model_custom,
                 include_mutes,
+                use_tta2x,
             ],
             outputs=[extract_output_info],
         )
@@ -1253,7 +1263,7 @@ def train_tab():
 
                 # Feature extract
                 f0_method, embedder_model, include_mutes,
-                embedder_model_custom,
+                embedder_model_custom, use_tta2x,
 
                 # Training
                 batch_size, epoch_save_frequency, total_epoch_count,

@@ -29,9 +29,11 @@ def model_information(path):
     overtrain_info = model_data.get("overtrain_info", "None")
     model_author = model_data.get("author", "None")
     embedder_model = model_data.get("embedder_model", "None")
+    use_tta2x = bool(model_data.get("use_tta2x", False))
     speakers_id = model_data.get("speakers_id", 0)
 
     pitch_guidance = "True" if f0 == 1 else "False"
+    use_tta2x_label = "Enabled" if use_tta2x else "Disabled"
 
     creation_date_str = prettify_date(creation_date) if creation_date else "None"
 
@@ -46,7 +48,8 @@ def model_information(path):
         f"Dataset Length: {dataset_lenght}\n"
         f"Creation Date: {creation_date_str}\n"
         f"Hash (ID): {model_hash}\n"
-        f"Overtrain Info: {overtrain_info}"
-        f"Embedder Model: {embedder_model}"
+        f"Overtrain Info: {overtrain_info}\n"
+        f"Embedder Model: {embedder_model}\n"
+        f"TTA2x Content Features: {use_tta2x_label}\n"
         f"Max Speakers ID: {speakers_id}"
     )

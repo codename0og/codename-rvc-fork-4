@@ -2,6 +2,8 @@ import os
 import torch
 from collections import OrderedDict
 
+from rvc.train.process.extract_model import load_vocoder_params
+
 deep_debug_merging = False # For dev or debugging purposes
 
 def extract(ckpt):
@@ -26,6 +28,7 @@ def model_blender(name, path1, path2, ratio):
         # Load checkpoints
         ckpt1 = torch.load(path1, map_location="cpu", weights_only=True)
         ckpt2 = torch.load(path2, map_location="cpu", weights_only=True)
+        meta1 = ckpt1
 
         if deep_debug_merging:
             print(f"[DEBUG] Loaded ckpt1 keys: {list(ckpt1.keys())}")
@@ -47,6 +50,36 @@ def model_blender(name, path1, path2, ratio):
         cfg_version = ckpt1["version"]
         cfg_sr = sr1
         vocoder = ckpt1.get("vocoder", "HiFi-GAN")
+        vocoder2 = ckpt2.get("vocoder", "HiFi-GAN")
+        if vocoder != vocoder2:
+            err_msg = (
+                "Fail to merge the models. "
+                f"Vocoder architectures differ ({vocoder} vs {vocoder2})."
+            )
+            print(f"[DEBUG] {err_msg}")
+            return err_msg, None
+
+        vocoder_params = ckpt1.get("vocoder_params")
+        vocoder_params2 = ckpt2.get("vocoder_params")
+        if vocoder_params and vocoder_params2 and vocoder_params != vocoder_params2:
+            err_msg = "Fail to merge the models. The vocoder configurations are not the same."
+            print(f"[DEBUG] {err_msg}")
+            return err_msg, None
+        if not vocoder_params:
+            vocoder_params = vocoder_params2
+        if not vocoder_params and len(cfg) == 13:
+            try:
+                vocoder_params = load_vocoder_params(cfg_sr, vocoder)
+                print("[DEBUG] Reconstructed missing vocoder parameters from config files.")
+            except Exception as error:
+                err_msg = f"Fail to merge the models. Missing vocoder parameters: {error}"
+                print(f"[DEBUG] {err_msg}")
+                return err_msg, None
+
+        use_tta2x = bool(ckpt1.get("use_tta2x", False))
+        use_tta2x_2 = bool(ckpt2.get("use_tta2x", False))
+        if use_tta2x != use_tta2x_2:
+            print("[DEBUG] Warning: the two models have different TTA2x content feature settings; keeping the setting of the first model.")
         print(f"[DEBUG] Config: {cfg}, sr: {cfg_sr}, version: {cfg_version}")
 
         # Extract models if needed
@@ -98,11 +131,23 @@ def model_blender(name, path1, path2, ratio):
 
         # Append additional configuration data
         opt["config"] = cfg
+        if vocoder_params:
+            opt["vocoder_params"] = vocoder_params
         opt["sr"] = cfg_sr
         opt["f0"] = cfg_f0
         opt["version"] = cfg_version
         opt["info"] = message
         opt["vocoder"] = vocoder
+        opt["use_tta2x"] = use_tta2x
+
+        # Preserve inference-relevant metadata from the first model.
+        for key in ("embedder_model", "vocoder_architecture", "dataset_length"):
+            if key in meta1:
+                opt[key] = meta1[key]
+        emb_g = opt["weight"].get("emb_g.weight")
+        opt["speakers_id"] = (
+            emb_g.shape[0] if emb_g is not None else meta1.get("speakers_id", 1)
+        )
 
         output_path = os.path.join("logs", f"{name}.pth")
         torch.save(opt, output_path)

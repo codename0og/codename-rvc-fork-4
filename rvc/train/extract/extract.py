@@ -13,14 +13,27 @@ import json
 now_dir = os.getcwd()
 sys.path.append(os.path.join(now_dir))
 
-from rvc.lib.utils import load_audio_16k, load_embedder_model, extract_features
-from rvc.train.extract.preparing_files import generate_config, generate_filelist
+from rvc.lib.utils import (
+    load_audio_16k,
+    load_embedder_model,
+    extract_features,
+    extract_features_tta2x,
+)
+from rvc.train.extract.preparing_files import (
+    generate_config,
+    generate_filelist,
+    get_mute_folder,
+)
 from rvc.lib.predictors.f0 import CREPE, RMVPE, FCPE
 from rvc.configs.config import Config
 
 # Load config
 config = Config()
 mp.set_start_method("spawn", force=True)
+
+
+def _str2bool(value):
+    return str(value).lower() in ("1", "true", "yes", "y", "on")
 
 
 class FeatureInput:
@@ -121,7 +134,8 @@ def run_pitch_extraction(files, devices, f0_method, threads):
 
 
 def process_file_embedding(
-    files, embedder_model, embedder_model_custom, device_num, device, n_threads
+    files, embedder_model, embedder_model_custom, device_num, device, n_threads,
+    use_tta2x=False,
 ):
     model, do_normalize = load_embedder_model(embedder_model, embedder_model_custom)
     model = model.to(device).float()
@@ -135,9 +149,17 @@ def process_file_embedding(
         feats = torch.from_numpy(load_audio_16k(wav_file_path)).to(device).float()
         feats = feats.view(1, -1)
         with torch.no_grad():
-            result = extract_features(model, feats, "v2", do_normalize=do_normalize)
+            if use_tta2x:
+                result = extract_features_tta2x(
+                    model, feats, "v2", do_normalize=do_normalize
+                )
+            else:
+                result = extract_features(
+                    model, feats, "v2", do_normalize=do_normalize
+                )
         feats_out = result.squeeze(0).float().cpu().numpy()
         if not np.isnan(feats_out).any():
+            os.makedirs(os.path.dirname(out_file_path), exist_ok=True)
             np.save(out_file_path, feats_out, allow_pickle=False)
         else:
             print(f"{wav_file_path} produced NaN values; skipping.")
@@ -150,11 +172,13 @@ def process_file_embedding(
 
 
 def run_embedding_extraction(
-    files, devices, embedder_model, embedder_model_custom, threads
+    files, devices, embedder_model, embedder_model_custom, threads,
+    use_tta2x=False,
 ):
     devices_str = ", ".join(devices)
+    tta_label = " (TTA2x enabled)" if use_tta2x else ""
     print(
-        f"Starting embedding extraction with {num_processes} threads on {devices_str}..."
+        f"Starting embedding extraction{tta_label} with {num_processes} threads on {devices_str}..."
     )
     start_time = time.time()
     with concurrent.futures.ProcessPoolExecutor(max_workers=len(devices)) as executor:
@@ -167,6 +191,7 @@ def run_embedding_extraction(
                 i,
                 devices[i],
                 threads // len(devices),
+                use_tta2x,
             )
             for i in range(len(devices))
         ]
@@ -185,6 +210,7 @@ if __name__ == "__main__":
     embedder_model = sys.argv[7]
     embedder_model_custom = sys.argv[8] if len(sys.argv) > 8 else None
     include_mutes = int(sys.argv[9]) if len(sys.argv) > 9 else 2
+    use_tta2x = _str2bool(sys.argv[10]) if len(sys.argv) > 10 else False
 
     wav_path = os.path.join(exp_dir, "sliced_audios_16k")
     os.makedirs(os.path.join(exp_dir, "f0"), exist_ok=True)
@@ -200,7 +226,24 @@ if __name__ == "__main__":
             data = json.load(f)
     else:
         data = {}
+
+    previous_use_tta2x = bool(data.get("use_tta2x", False))
+    if previous_use_tta2x != use_tta2x:
+        removed = 0
+        for feature_file in glob.glob(os.path.join(exp_dir, "extracted", "*.npy")):
+            try:
+                os.remove(feature_file)
+                removed += 1
+            except OSError:
+                pass
+        if removed > 0:
+            print(
+                f"[Extract] TTA2x setting changed ({previous_use_tta2x} -> {use_tta2x}); "
+                f"cleared {removed} cached feature file(s)."
+            )
+
     data["embedder_model"] = chosen_embedder_model
+    data["use_tta2x"] = use_tta2x
     with open(file_path, "w") as f:
         json.dump(data, f, indent=4)
 
@@ -215,13 +258,44 @@ if __name__ == "__main__":
         ]
         files.append(file_info)
 
+    if use_tta2x and include_mutes > 0:
+        mute_folder = get_mute_folder(embedder_model)
+        mute_base_path = os.path.join(now_dir, "logs", mute_folder)
+        mute_wav_path = os.path.join(mute_base_path, "sliced_audios_16k", "mute.wav")
+        if os.path.exists(mute_wav_path):
+            files.append(
+                [
+                    mute_wav_path,
+                    os.path.join(mute_base_path, "f0", "mute.wav.npy"),
+                    os.path.join(mute_base_path, "f0_voiced", "mute.wav.npy"),
+                    os.path.join(mute_base_path, "extracted", "mute_tta2x.npy"),
+                ]
+            )
+        else:
+            print(
+                f"[Extract] Warning: mute audio not found at {mute_wav_path}; "
+                "TTA2x mute feature will not be generated."
+            )
+
     devices = ["cpu"] if gpus == "-" else [f"cuda:{idx}" for idx in gpus.split("-")]
 
     run_pitch_extraction(files, devices, f0_method, num_processes)
 
     run_embedding_extraction(
-        files, devices, embedder_model, embedder_model_custom, num_processes
+        files,
+        devices,
+        embedder_model,
+        embedder_model_custom,
+        num_processes,
+        use_tta2x=use_tta2x,
     )
 
     generate_config(sample_rate, exp_dir, vocoder_arch)
-    generate_filelist(exp_dir, sample_rate, include_mutes, embedder_model, vocoder_arch)
+    generate_filelist(
+        exp_dir,
+        sample_rate,
+        include_mutes,
+        embedder_model,
+        vocoder_arch,
+        use_tta2x=use_tta2x,
+    )

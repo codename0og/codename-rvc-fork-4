@@ -2,6 +2,7 @@ import os
 import signal
 import datetime
 import glob
+import json
 import math
 import re
 import sys
@@ -129,6 +130,16 @@ model_info_path = os.path.join(experiment_dir, "model_info.json")
 # Load the config from json
 config = load_config_from_json(config_save_path)
 config.data.training_files = os.path.join(experiment_dir, "filelist.txt")
+
+use_tta2x = False
+try:
+    with open(model_info_path, "r") as f:
+        use_tta2x = bool(json.load(f).get("use_tta2x", False))
+except Exception:
+    pass
+config.data.use_tta2x = use_tta2x
+if use_tta2x:
+    print("[TRAIN] TTA2x content features detected: skipping 2x feature repeat.")
 
 # AMP precision / dtype init
 train_dtype = torch.float16 if config.train.fp16_run else torch.float32
@@ -685,9 +696,18 @@ def get_reference_sample(train_loader, device, config):
     if use_custom_ref:
         print("[REFERENCE] Using custom reference input from 'logs\\reference\\'")
 
-        phone = torch.FloatTensor(np.repeat(np.load(os.path.join(reference_path, "ref_feats.npy")), 2, axis=0)).unsqueeze(0).to(device)
-        pitch = torch.LongTensor(np.load(os.path.join(reference_path, "ref_f0c.npy"))).unsqueeze(0).to(device)
-        pitchf = torch.FloatTensor(np.load(os.path.join(reference_path, "ref_f0f.npy"))).unsqueeze(0).to(device)
+        use_tta2x = bool(getattr(config.data, "use_tta2x", False))
+        ref_feats = np.load(os.path.join(reference_path, "ref_feats.npy"))
+        ref_f0c = np.load(os.path.join(reference_path, "ref_f0c.npy"))
+        ref_f0f = np.load(os.path.join(reference_path, "ref_f0f.npy"))
+        if not use_tta2x:
+            ref_feats = np.repeat(ref_feats, 2, axis=0)
+        elif ref_feats.shape[0] * 2 <= min(len(ref_f0c), len(ref_f0f)):
+            # Legacy 50 fps reference features: repeat only for this preview sample.
+            ref_feats = np.repeat(ref_feats, 2, axis=0)
+        phone = torch.FloatTensor(ref_feats).unsqueeze(0).to(device)
+        pitch = torch.LongTensor(ref_f0c).unsqueeze(0).to(device)
+        pitchf = torch.FloatTensor(ref_f0f).unsqueeze(0).to(device)
 
         # Measure lengths
         lengths = [phone.shape[1], pitch.shape[1], pitchf.shape[1]]

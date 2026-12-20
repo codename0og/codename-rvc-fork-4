@@ -239,6 +239,22 @@ def load_embedder_model(embedder_model, custom_embedder=None):
     return model, do_normalize
 
 
+def _extract_features_raw(model, source, version):
+    if version == "v1":
+        outputs = model(
+            input_values=source,
+            output_hidden_states=True,
+            return_dict=True,
+        )
+        return model.final_proj(outputs.hidden_states[9])
+
+    return model(
+        input_values=source,
+        output_hidden_states=False,
+        return_dict=True,
+    ).last_hidden_state
+
+
 def extract_features(model, source, version, do_normalize=False):
     """Extract HuBERT features for RVC inference/training.
 
@@ -259,17 +275,40 @@ def extract_features(model, source, version, do_normalize=False):
     """
     if do_normalize:
         source = F.layer_norm(source, source.shape)
+    return _extract_features_raw(model, source, version)
 
-    if version == "v1":
-        outputs = model(
-            input_values=source,
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        return model.final_proj(outputs.hidden_states[9])
 
-    return model(
-        input_values=source,
-        output_hidden_states=False,
-        return_dict=True,
-    ).last_hidden_state
+def extract_features_tta2x(model, source, version, do_normalize=False):
+    """Extract features on a 100 fps grid using TTA2x (test-time augmentation).
+
+    This is a 1:1 reproduction of DDSP-SVC's ContentVec TTA2x approach:
+    run the encoder once on the original waveform (frames at 0, 20, 40... ms),
+    then again with the waveform delayed by 160 samples / 10 ms at 16 kHz
+    (half of the encoder's 320-sample hop; frames at 10, 30, 50... ms), and
+    interleave the two 50 fps streams into a single 100 fps stream.
+
+    Args:
+        model: HubertModelWithFinalProj instance.
+        source: Audio tensor of shape (1, num_samples).
+        version: "v1" or "v2".
+        do_normalize: Whether to normalize the input waveform before the two passes.
+
+    Returns:
+        Tensor of shape (1, ~2T, 256) for v1 or (1, ~2T, 768) for v2.
+    """
+    if do_normalize:
+        source = F.layer_norm(source, source.shape)
+    feats = _extract_features_raw(model, source, version)
+    shifted_source = F.pad(source, (160, 0))
+    feats2 = _extract_features_raw(model, shifted_source, version)
+
+    n = feats2.shape[1] - feats.shape[1]
+    if n > 0:
+        feats = F.pad(feats, (0, 0, 0, 1))
+    feats_tta = torch.cat((feats2, feats), dim=2).reshape(
+        feats.shape[0], -1, feats.shape[-1]
+    )
+    feats_tta = feats_tta[:, 1:, :]
+    if n > 0:
+        feats_tta = feats_tta[:, :-1, :]
+    return feats_tta

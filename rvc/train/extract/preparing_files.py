@@ -17,8 +17,18 @@ def generate_config(sample_rate: int, model_path: str, vocoder_arch: str):
     else:
         print(f"Config file already exists at {config_save_path}")
 
+def get_mute_folder(embedder_model: str = "contentvec"):
+    if embedder_model == "contentvec":
+        return "mute"
+    elif embedder_model == "spin_v1":
+        return "mute_spin_v1"
+    else:
+        return "mute_spin_v2"
+
+
 def generate_filelist(
-    model_path: str, sample_rate: int, include_mutes: int = 2, embedder_model: str = "contentvec", vocoder_arch: str = "hifi"
+    model_path: str, sample_rate: int, include_mutes: int = 2, embedder_model: str = "contentvec", vocoder_arch: str = "hifi",
+    use_tta2x: bool = False,
 ):
     gt_wavs_dir = os.path.join(model_path, "sliced_audios")
     feature_dir = os.path.join(model_path, f"extracted")
@@ -35,13 +45,7 @@ def generate_filelist(
 
     options = []
 
-    if embedder_model == "contentvec":
-        mute_folder = "mute"
-    elif embedder_model == "spin_v1":
-        mute_folder = "mute_spin_v1"
-    else:
-        mute_folder = "mute_spin_v2"
-
+    mute_folder = get_mute_folder(embedder_model)
     mute_base_path = os.path.join(current_directory, "logs", mute_folder)
 
     sids = []
@@ -60,8 +64,9 @@ def generate_filelist(
         mute_audio_path = os.path.join(
             mute_base_path, "sliced_audios", f"mute{sample_rate}.wav"
         )
+        mute_feature_name = "mute_tta2x.npy" if use_tta2x else "mute.npy"
         mute_feature_path = os.path.join(
-            mute_base_path, f"extracted", "mute.npy"
+            mute_base_path, "extracted", mute_feature_name
         )
         mute_f0_path = os.path.join(mute_base_path, "f0", "mute.wav.npy")
         mute_f0nsf_path = os.path.join(mute_base_path, "f0_voiced", "mute.wav.npy")
@@ -81,6 +86,7 @@ def generate_filelist(
 
     data["speakers_id"] = len(sids)
     data["vocoder_architecture"] = vocoder_arch
+    data["use_tta2x"] = bool(use_tta2x)
 
     with open(file_path, "w") as f:
         json.dump(data, f, indent=4)

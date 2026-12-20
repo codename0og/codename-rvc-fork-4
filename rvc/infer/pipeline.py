@@ -16,7 +16,7 @@ now_dir = os.getcwd()
 sys.path.append(now_dir)
 
 from rvc.lib.predictors.f0 import CREPE, RMVPE, FCPE
-from rvc.lib.utils import extract_features
+from rvc.lib.utils import extract_features, extract_features_tta2x
 
 import logging
 
@@ -289,6 +289,7 @@ class Pipeline:
         version,
         protect,
         seed,
+        use_tta2x=False,
     ):
         """
         Performs voice conversion on a given audio segment.
@@ -320,7 +321,10 @@ class Pipeline:
             feats = feats.view(1, -1).to(self.device)
 
             # extract features with contentvec on audio0
-            feats = extract_features(model, feats, version)
+            if use_tta2x:
+                feats = extract_features_tta2x(model, feats, version)
+            else:
+                feats = extract_features(model, feats, version)
 
             # make a copy for pitch guidance and protection
             feats0 = feats.clone() if pitch_guidance else None
@@ -331,18 +335,20 @@ class Pipeline:
                     feats, index, big_npy, index_rate
                 )
 
-            # feature upsampling
-            feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(
-                0, 2, 1
-            )
+            # feature upsampling (TTA2x features are already at 100 fps)
+            if not use_tta2x:
+                feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(
+                    0, 2, 1
+                )
 
             # adjust the length if the audio is short
             p_len = min(audio0.shape[0] // self.window, feats.shape[1])
 
             if pitch_guidance:
-                feats0 = F.interpolate(feats0.permute(0, 2, 1), scale_factor=2).permute(
-                    0, 2, 1
-                )
+                if not use_tta2x:
+                    feats0 = F.interpolate(feats0.permute(0, 2, 1), scale_factor=2).permute(
+                        0, 2, 1
+                    )
                 pitch, pitchf = pitch[:, :p_len], pitchf[:, :p_len]
                 # Pitch protection blending
                 if protect < 0.5:
@@ -411,6 +417,7 @@ class Pipeline:
         f0_file,
         seed,
         loaded_index=None,
+        use_tta2x=False,
     ):
         """
         The main pipeline function for performing voice conversion.
@@ -436,6 +443,7 @@ class Pipeline:
             f0_file: Path to a file containing an F0 contour to use.
             seed: Seed for randomization of noise.
             loaded_index: A pre-loaded FAISS index object.
+            use_tta2x: Whether the model was trained with TTA2x content features.
         """
 
         if seed == 0:
@@ -537,6 +545,7 @@ class Pipeline:
                         version,
                         protect,
                         seed,
+                        use_tta2x,
                     )[self.t_pad_tgt : -self.t_pad_tgt]
                 )
             else:
@@ -554,6 +563,7 @@ class Pipeline:
                         version,
                         protect,
                         seed,
+                        use_tta2x,
                     )[self.t_pad_tgt : -self.t_pad_tgt]
                 )
 
@@ -574,6 +584,7 @@ class Pipeline:
                     version,
                     protect,
                     seed,
+                    use_tta2x,
                 )[self.t_pad_tgt : -self.t_pad_tgt]
             )
         else:
@@ -591,6 +602,7 @@ class Pipeline:
                     version,
                     protect,
                     seed,
+                    use_tta2x,
                 )[self.t_pad_tgt : -self.t_pad_tgt]
             )
         audio_opt = np.concatenate(audio_opt)

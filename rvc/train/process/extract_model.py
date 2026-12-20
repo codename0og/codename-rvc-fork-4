@@ -11,6 +11,22 @@ now_dir = os.getcwd()
 sys.path.append(now_dir)
 
 
+VOCODER_CONFIG_FOLDER = {
+    "HiFi-GAN": "hifi",
+    "APEX-GAN": "apex_gan",
+    "RefineGAN": "refine",
+    "RingFormer_v1": "ringformer_v1",
+    "RingFormer_v2": "ringformer_v2",
+    "Wavehax": "wavehax",
+}
+
+
+class _ConfigNode:
+    def __init__(self, data):
+        for key, value in data.items():
+            setattr(self, key, _ConfigNode(value) if isinstance(value, dict) else value)
+
+
 def replace_keys_in_dict(d, old_key_part, new_key_part):
     if isinstance(d, OrderedDict):
         updated_dict = OrderedDict()
@@ -75,6 +91,24 @@ def build_synth_config(hps, vocoder):
     return config_list, vocoder_params
 
 
+def load_vocoder_params(sr, vocoder):
+    """Rebuild vocoder-specific kwargs from the matching config JSON."""
+    folder = VOCODER_CONFIG_FOLDER.get(vocoder)
+    if folder is None:
+        raise ValueError(f"Unknown vocoder architecture: {vocoder}")
+
+    config_path = os.path.join(now_dir, "rvc", "configs", folder, f"{sr}.json")
+    if not os.path.isfile(config_path):
+        raise FileNotFoundError(
+            f"No config found for vocoder '{vocoder}' at {sr}Hz: {config_path}"
+        )
+
+    with open(config_path, "r") as f:
+        hps = _ConfigNode(json.load(f))
+
+    return build_synth_config(hps, vocoder)[1]
+
+
 def extract_model(
     ckpt,
     sr,
@@ -99,11 +133,13 @@ def extract_model(
                 embedder_model = data.get("embedder_model", None)
                 speakers_id = data.get("speakers_id", 1)
                 vocoder_architecture = data.get("vocoder_architecture", None)
+                use_tta2x = bool(data.get("use_tta2x", False))
         else:
             dataset_length = None
             embedder_model = None
             speakers_id = 1
             vocoder_architecture = None
+            use_tta2x = False
 
         with open(os.path.join(now_dir, "assets", "config.json"), "r") as f:
             data = json.load(f)
@@ -131,6 +167,7 @@ def extract_model(
         opt["model_name"] = name
         opt["author"] = model_author
         opt["embedder_model"] = embedder_model
+        opt["use_tta2x"] = use_tta2x
         opt["speakers_id"] = speakers_id
         opt["vocoder"] = vocoder
         opt["vocoder_architecture"] = vocoder_architecture

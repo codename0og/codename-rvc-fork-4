@@ -36,6 +36,7 @@ from rvc.lib.utils import load_audio_infer, load_embedder_model
 from rvc.lib.tools.split_audio import process_audio, merge_audio
 from rvc.lib.algorithm.synthesizers import Synthesizer
 from rvc.configs.config import Config
+from rvc.train.process.extract_model import load_vocoder_params
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -64,6 +65,7 @@ class VoiceConverter:
         self.version = None  # Model version
         self.n_spk = None  # Number of speakers in the model
         self.use_f0 = None  # Whether the model uses F0
+        self.use_tta2x = False  # Whether the model was trained with TTA2x content features
         self.loaded_model = None
         self.loaded_index = None # Holds the deserialized Faiss index
 
@@ -331,6 +333,7 @@ class VoiceConverter:
                     f0_file=f0_file,
                     seed=seed,
                     loaded_index=self.loaded_index,
+                    use_tta2x=self.use_tta2x,
                 )
                 converted_chunks.append(audio_opt)
                 if split_audio:
@@ -488,6 +491,7 @@ class VoiceConverter:
         else:
             self.vc = None
             self.loaded_model = None
+            self.use_tta2x = False
 
     def cleanup_model(self):
         """
@@ -496,6 +500,7 @@ class VoiceConverter:
         import gc
         for attr in ("net_g", "n_spk", "vc", "hubert_model", "tgt_sr", "cpt", "active_cpt", "loaded_model", "loaded_index"):
             setattr(self, attr, None)
+        self.use_tta2x = False
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -509,6 +514,7 @@ class VoiceConverter:
         """
         self.cpt = None
         self.loaded_index = None
+        self.use_tta2x = False
 
         if not os.path.isfile(weight_root):
             print(f"Model file not found: {weight_root}")
@@ -559,6 +565,7 @@ class VoiceConverter:
             self.use_f0 = self.active_cpt.get("f0", 1)
             self.version = self.active_cpt.get("version", "v1")
             self.vocoder = self.active_cpt.get("vocoder", "HiFi-GAN")
+            self.use_tta2x = bool(self.active_cpt.get("use_tta2x", False))
 
             # New format
             if len(cfg) == 13:
@@ -567,7 +574,13 @@ class VoiceConverter:
                     "use_f0": self.use_f0,
                     "vocoder": self.vocoder,
                 }
-                synth_kwargs.update(self.active_cpt.get("vocoder_params", {}))
+                vocoder_params = self.active_cpt.get("vocoder_params")
+                if not vocoder_params:
+                    # Older blended models were saved without the new-format
+                    # vocoder kwargs. Rebuild them from the matching config.
+                    vocoder_params = load_vocoder_params(self.tgt_sr, self.vocoder)
+                    print("[Infer] Reconstructed missing vocoder parameters from config files.")
+                synth_kwargs.update(vocoder_params)
                 self.net_g = Synthesizer(*cfg, **synth_kwargs)
             else: # Legacy format
                 cfg[-3] = self.active_cpt["weight"]["emb_g.weight"].shape[0]
